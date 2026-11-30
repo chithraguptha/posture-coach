@@ -27,3 +27,13 @@ Settings live in `~/PostureCoach/config.json`, the per-minute log in `~/PostureC
 ## Limits
 
 Measurements are camera estimates, not a medical assessment. A front camera cannot see the spine directly; for the most accurate back angle use a second camera beside you (`M` for side mode).
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+ruff check .
+pytest -q
+```
+
+Tests drive the app's logic with synthetic MediaPipe landmarks (`tests/poses.py`), so they run without a camera or the pose model. CI runs lint and tests on Python 3.10 and 3.12 for every pull request.

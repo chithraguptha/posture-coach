@@ -13,7 +13,7 @@ Keys (main window): B body scan  C recalibrate  P pause  M front/side mode
                     +/- sensitivity  L lock on/off  S snooze  Q quit
 Everything runs on this Mac. No video is saved or sent anywhere.
 """
-import os, sys, time, json, math, csv, ssl, subprocess, urllib.request, textwrap
+import os, sys, time, json, math, csv, ssl, subprocess, urllib.request
 from functools import lru_cache
 
 import numpy as np
@@ -176,10 +176,12 @@ class Pt:
 
 def to_points(lms, W, H):
     out = []
-    for l in lms:
-        g = (lambda k: l[k]) if isinstance(l, dict) else (lambda k: getattr(l, k))
-        v = g("visibility")
-        out.append(Pt(g("x") * W, g("y") * H, g("z") * W, 1.0 if v is None else v))
+    for lm in lms:
+        if isinstance(lm, dict):
+            x, y, z, v = lm["x"], lm["y"], lm["z"], lm.get("visibility")
+        else:
+            x, y, z, v = lm.x, lm.y, lm.z, lm.visibility
+        out.append(Pt(x * W, y * H, z * W, 1.0 if v is None else v))
     return out
 
 
@@ -730,7 +732,6 @@ class Coach:
         steps = [("front", "Front: face the camera"), ("side1", "Side: turn one side to the camera"),
                  ("side2", "Other side: turn the other way")]
         yy = y + 46
-        order = [s for s, _ in steps]
         for key, label in steps:
             done = key in self.scan
             cur = key == self.step

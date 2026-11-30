@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  # every branch, so stacked PRs get checks even when the PR event itself doesn't start a run
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - name: Install
+        run: pip install -r requirements-dev.txt
+      - name: Lint
+        run: ruff check .
+      - name: Test
+        run: pytest -q
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Check the web page's script parses
+        run: |
+          python3 - <<'PY'
+          import re
+          s = open("web/index.html").read()
+          m = re.findall(r'<script type="module">(.*?)</script>', s, re.S)
+          assert m, "module script not found"
+          open("/tmp/page.mjs", "w").write(m[0])
+          PY
+          node --check /tmp/page.mjs

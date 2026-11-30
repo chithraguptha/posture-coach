@@ -1,0 +1,6 @@
+# Everything tests need. MediaPipe itself is only needed to run the app, not the tests.
+numpy
+opencv-python-headless>=4.8
+pillow>=10.1
+pytest>=8
+ruff>=0.6
