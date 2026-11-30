@@ -25,14 +25,19 @@ class Judge:
         self.__init__(self.window, self.enter, self.leave, self.move_speed, self.move_hold)
 
     def moving(self, now, pos):
-        """pos: (x, y) of the shoulder midpoint in face widths. Returns True while frozen."""
-        if pos is not None and self.last_pos is not None:
-            t0, x0, y0 = self.last_pos
-            dt = now - t0
-            if dt > 0 and math.hypot(pos[0] - x0, pos[1] - y0) / dt > self.move_speed:
-                self.frozen_until = now + self.move_hold
+        """pos: (x, y) of the shoulder midpoint in face widths. Returns True while frozen.
+        Speed is measured against where you were ~0.3 s ago, not the previous frame,
+        so landmark jitter between frames isn't mistaken for movement."""
         if pos is not None:
-            self.last_pos = (now, pos[0], pos[1])
+            trail = self.last_pos if isinstance(self.last_pos, deque) else deque()
+            trail.append((now, pos[0], pos[1]))
+            while len(trail) > 1 and now - trail[1][0] >= 0.3:
+                trail.popleft()
+            t0, x0, y0 = trail[0]
+            dt = now - t0
+            if dt >= 0.1 and math.hypot(pos[0] - x0, pos[1] - y0) / dt > self.move_speed:
+                self.frozen_until = now + self.move_hold
+            self.last_pos = trail
         return now < self.frozen_until
 
     def update(self, now, checks, pos=None):

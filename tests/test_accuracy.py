@@ -145,3 +145,25 @@ def test_coach_pauses_alerts_when_camera_moved(runner):
         runner.t += 0.1
         c.update(front(**SLIGHT_SLOUCH), W, H, runner.t, tilted)
     assert c.status[0] == "Camera moved" and not c.locked
+
+
+def test_chin_down_moves_nose_below_the_ears():
+    """Physical check, independent of the estimator: nodding down must push the nose
+    further below the ear line in the image, and must read as positive pitch."""
+    neutral, down = pts(front()), pts(front(pitch=20))
+    gap = lambda p: p[headpose.NOSE].y - (p[headpose.L_EAR].y + p[headpose.R_EAR].y) / 2
+    assert gap(down) > gap(neutral) + 10
+    assert measure(pitch=20)["pitch"] > 15
+
+
+def test_frame_to_frame_jitter_is_not_movement():
+    """At 30-60 checks per second, a couple of pixels of landmark noise between frames
+    is a high instantaneous speed; it must not freeze judging."""
+    j = Judge()
+    rng = np.random.default_rng(3)
+    t, frozen_any = 0.0, False
+    for _ in range(300):  # 5 s at 60 Hz, ~0.02 face-width jitter
+        t += 1 / 60
+        _, _, frozen = j.update(t, [("slump", 0.2, "slumping")], tuple(rng.normal(0, 0.02, 2)))
+        frozen_any |= frozen
+    assert not frozen_any
