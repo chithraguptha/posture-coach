@@ -1,8 +1,8 @@
 name: CI
 
 on:
+  # every branch, so stacked PRs get checks even when the PR event itself doesn't start a run
   push:
-    branches: [main]
   pull_request:
 
 jobs:
