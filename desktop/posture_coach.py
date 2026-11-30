@@ -23,6 +23,7 @@ from PIL import Image, ImageDraw, ImageFont
 import headpose
 from drift import Drift, person_box
 from temporal import Judge
+import personal_model as pm
 
 APP_DIR = os.path.expanduser("~/PostureCoach")
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
@@ -46,6 +47,7 @@ DEFAULT_CONFIG = dict(
     sound=True,
     monitor_mode="front", # "front" (laptop camera) or "side" (camera beside you)
     camera_index=0,
+    use_personal_model=True,  # once trained and accurate on held-out data
 )
 SENS_K = {1: 1.5, 2: 1.2, 3: 1.0, 4: 0.8, 5: 0.65}
 
@@ -56,6 +58,14 @@ GOOD = (23, 168, 101); WARN = (232, 163, 23); BAD = (229, 72, 77); WHITE = (255,
 
 NOSE, L_EYE, R_EYE, L_EAR, R_EAR, M_L, M_R = 0, 2, 5, 7, 8, 9, 10
 L_SH, R_SH, L_EL, R_EL, L_HIP, R_HIP = 11, 12, 13, 14, 23, 24
+
+
+def rec_dir():
+    return os.path.join(APP_DIR, "recordings")
+
+
+def model_path():
+    return os.path.join(APP_DIR, "personal_model.json")
 
 
 # ---------------------------------------------------------------- storage
@@ -449,6 +459,8 @@ class Coach:
         self.last_tick = time.time()
         self.cam_frame = None; self.points = None
         self.judge = Judge()
+        self.model = pm.Model.load(model_path())
+        self.recorder = None; self.train_result = None
         self.drift = Drift(REF_PATH)
         self.size = None; self.frame = None
         self.moved_since = None; self.last_drift_check = 0.0
@@ -553,6 +565,8 @@ class Coach:
             return self._update_front_capture(p, now)
         if self.state == "monitor":
             return self._update_monitor(p, now, dt)
+        if self.state == "record":
+            return self._update_record(p, now)
 
     def _update_scan(self, p, now):
         if self.step == "front":
@@ -659,6 +673,41 @@ class Coach:
             self.cfg["monitor_mode"] = "front"; save_json(CONFIG_PATH, self.cfg)
             beep(self.cfg, "Glass"); notify("Calibrated. I'll watch your posture now.")
 
+    # ---------- personal model
+    def start_recording(self, protocol=None, settle=None):
+        if not self.profile.get("front_base"):
+            self.status = ("Calibrate first", WARN, "Run the body scan before recording postures.")
+            return
+        self.unlock()
+        self.recorder = pm.Recorder(protocol or pm.PROTOCOL, pm.SETTLE if settle is None else settle)
+        self.state = "record"; self.status = ("Recording", MUT, "")
+
+    def _update_record(self, p, now):
+        r = self.recorder
+        m, err = front_measure(p, self.size)
+        feats = None
+        if m:
+            base = self.profile["front_base"]
+            feats = pm.feature_vector(derive_front(m, base)[0], m, base)
+        r.feed(now, feats)
+        self.hint = err or ""
+        if r.done:
+            r.save(rec_dir())
+            self.retrain()
+            self.state = "model_report"
+
+    def retrain(self):
+        try:
+            self.model = pm.train_from_folder(rec_dir(), model_path())
+            self.train_result = None
+        except ValueError as e:
+            self.train_result = str(e)
+        self.judge.reset()
+
+    def model_active(self):
+        return bool(self.model and self.cfg.get("use_personal_model") and self.model.trustworthy
+                    and self.cfg["monitor_mode"] == "front")
+
     def _camera_moved(self, p, now):
         if self.frame is None or self.size is None or now - self.last_drift_check < 2.0:
             return self.moved_since is not None and now - self.moved_since > 8
@@ -692,8 +741,16 @@ class Coach:
                                "Sit in your good posture and press C to recalibrate.")
                 self.bad_since = None
                 return
-            self.rows, checks, inst = front_checks(m, self.profile["front_base"], self.k())
+            base = self.profile["front_base"]
+            self.rows, checks, inst = front_checks(m, base, self.k())
             pos = (m["cx"] / m["face"], m["slumpY"] / m["face"])
+            if self.model_active():
+                # the personal model decides; the rule rows stay on screen for information
+                p_bad, cls = self.model.p_bad(pm.feature_vector(derive_front(m, base)[0], m, base))
+                limit = 0.6 + 0.1 * (self.k() - 1)  # higher sensitivity -> lower probability needed
+                frac = p_bad / max(0.3, limit)
+                self.rows = [("Personal model", f"{p_bad * 100:.0f}% off", frac)] + self.rows
+                checks = [("model", frac, pm.MESSAGES.get(cls, "Fix your posture."))]
         else:
             m, err = side_measure(p, need_hip=False)
             if not m:
@@ -794,7 +851,9 @@ class Coach:
         d = ImageDraw.Draw(img)
         d.text((20, 18), "PostureCoach", font=font(28, True), fill=INK)
         sub = {"intro": "Welcome", "scan": "Body scan", "report": "Your posture report", "correct": "Correction",
-               "front_capture": "Calibration", "monitor": f"Monitoring · {self.cfg['monitor_mode']} camera"}[self.state]
+               "front_capture": "Calibration", "record": "Recording your postures", "model_report": "Personal model",
+               "monitor": f"Monitoring · {self.cfg['monitor_mode']} camera"
+               + (" · personal model" if self.model_active() else "")}[self.state]
         d.text((32 + d.textlength("PostureCoach", font=font(28, True)), 29), sub, font=font(16), fill=MUT)
         cx, cy, cw, ch = self.CAM
         if frame is not None:
@@ -904,7 +963,7 @@ class Coach:
             d.text((x, yy), lab, font=font(14), fill=INK if frac is not None else MUT)
             tw = d.textlength(val, font=font(14, True))
             d.text((x + w - tw, yy), val, font=font(14, True), fill=INK if frac is not None else MUT)
-            self._bar(d, x, yy + 19, w, frac); yy += 32
+            self._bar(d, x, yy + 19, w, frac); yy += 29
         day = self.day
         good = f"{100 * day['good'] / day['total']:.0f}%" if day["total"] > 30 else "–"
         sit = int((time.time() - self.sit_start) / 60)
@@ -913,21 +972,67 @@ class Coach:
             bx = x + i * (w // 3)
             d.text((bx, yy), big, font=font(22, True), fill=INK)
             d.text((bx, yy + 28), small, font=font(13), fill=MUT)
-        bw = (w - 10) // 2; by = self.H - 160
-        self._button(d, "main", (x, by, bw, 40), "Resume (P)" if self.paused else "Pause (P)", "pause")
-        self._button(d, "main", (x + bw + 10, by, bw, 40), "Recalibrate (C)", "recal")
-        self._button(d, "main", (x, by + 48, bw, 40), "Body scan (B)", "scan")
-        self._button(d, "main", (x + bw + 10, by + 48, bw, 40), f"Mode: {self.cfg['monitor_mode']} (M)", "mode")
-        self._button(d, "main", (x, by + 96, bw, 40), f"Lock: {'on' if self.cfg['lock_enabled'] else 'off'} (L)", "lock")
-        self._button(d, "main", (x + bw + 10, by + 96, bw // 2 - 5, 40), "−", "sens-")
-        self._button(d, "main", (x + bw + 10 + bw // 2 + 5, by + 96, bw // 2 - 5, 40), "+", "sens+")
-        d.text((x + bw + 10, by + 140), f"Sensitivity {self.cfg['sensitivity']}/5", font=font(12), fill=MUT)
+        bw = (w - 10) // 2; by = self.H - 190; bh = 36
+        self._button(d, "main", (x, by, bw, bh), "Resume (P)" if self.paused else "Pause (P)", "pause")
+        self._button(d, "main", (x + bw + 10, by, bw, bh), "Recalibrate (C)", "recal")
+        self._button(d, "main", (x, by + 44, bw, bh), "Body scan (B)", "scan")
+        self._button(d, "main", (x + bw + 10, by + 44, bw, bh), f"Mode: {self.cfg['monitor_mode']} (M)", "mode")
+        self._button(d, "main", (x, by + 88, bw, bh), f"Lock: {'on' if self.cfg['lock_enabled'] else 'off'} (L)", "lock")
+        self._button(d, "main", (x + bw + 10, by + 88, bw // 2 - 5, bh), "−", "sens-")
+        self._button(d, "main", (x + bw + 10 + bw // 2 + 5, by + 88, bw // 2 - 5, bh), "+", "sens+")
+        label = "Teach it your postures (R)" if not self.model else "Record more postures (R)"
+        self._button(d, "main", (x, by + 132, w, bh), label, "record")
+        d.text((x, by + 172), f"Sensitivity {self.cfg['sensitivity']}/5", font=font(12), fill=MUT)
         last = self.profile.get("last_scan")
         if last and time.time() - last > 7 * 86400:
             cx, cy, cw, ch = self.CAM
             note = "It's been a week. Press B to rescan and tighten your targets."
             d.rounded_rectangle((cx + 12, cy + 12, cx + 36 + d.textlength(note, font=font(14, True)), cy + 46), 8, fill=WARN)
             d.text((cx + 24, cy + 19), note, font=font(14, True), fill=BG)
+
+    def _panel_record(self, d, img, x, y, w):
+        r = self.recorder
+        now = self.last_tick
+        if r.done:
+            return
+        label, what, secs = r.current
+        frac, phase = r.progress(now)
+        d.text((x, y), f"Posture {r.i + 1} of {len(r.protocol)}", font=font(22, True), fill=INK)
+        yy = text_block(d, (x, y + 40), what, font(17), INK, w)
+        yy = text_block(d, (x, yy + 10), "Get into position…" if phase == "settle" else
+                        f"Recording. Keep it up for {int(secs * (1 - frac)) + 1} s.", font(15), WARN if phase == "settle" else GOOD, w)
+        yy += 16
+        for i, (lab, _, _) in enumerate(r.protocol):
+            col = GOOD if i < r.i else (INK if i == r.i else MUT)
+            d.text((x, yy), ("✓ " if i < r.i else "→ " if i == r.i else "   ") + lab.replace("_", " "), font=font(15, i == r.i), fill=col)
+            yy += 24
+        title = f"{label.replace('_', ' ').capitalize()} · {'get into position' if phase == 'settle' else 'recording'}"
+        self._overlay_instruction(d, title, self.hint or what, frac)
+
+    def _panel_model_report(self, d, img, x, y, w):
+        d.text((x, y), "Your personal model", font=font(22, True), fill=INK)
+        if self.train_result or not self.model:
+            text_block(d, (x, y + 40), self.train_result or "Training failed.", font(15), BAD, w)
+        else:
+            m = self.model.metrics
+            yy = y + 42
+            for label, val, good in [
+                ("Slouches caught", m.get("bad_recall"), 0.8),
+                ("Good posture left alone", m.get("good_specificity"), 0.9),
+                ("Exact posture named", m.get("accuracy"), 0.7),
+            ]:
+                v = "–" if val is None else f"{val * 100:.0f}%"
+                col = MUT if val is None else (GOOD if val >= good else WARN)
+                d.rounded_rectangle((x, yy, x + w, yy + 50), 10, fill=CARD)
+                d.text((x + 12, yy + 14), label, font=font(15), fill=INK)
+                tw = d.textlength(v, font=font(20, True))
+                d.text((x + w - 12 - tw, yy + 12), v, font=font(20, True), fill=col)
+                yy += 58
+            note = ("Measured on the last quarter of each recording, which the model didn't train on. "
+                    + ("It's accurate enough: monitoring now uses it." if self.model.trustworthy else
+                       "Not reliable enough yet, so the standard checks stay in charge. Record again (R) to add more data."))
+            text_block(d, (x, yy + 6), note, font(14), MUT, w)
+        self._button(d, "main", (x, self.H - 74, w, 48), "Back to monitoring (Enter)", "monitor", True)
 
     def render_lock(self, frame, size):
         self.buttons["lock"] = []
@@ -977,15 +1082,18 @@ class Coach:
         elif action == "sens+": self.cfg["sensitivity"] = min(5, self.cfg["sensitivity"] + 1); save_json(CONFIG_PATH, self.cfg)
         elif action == "sens-": self.cfg["sensitivity"] = max(1, self.cfg["sensitivity"] - 1); save_json(CONFIG_PATH, self.cfg)
         elif action == "snooze": self.snooze()
+        elif action == "record": self.start_recording()
+        elif action == "monitor": self.state = "monitor"; self.judge.reset()
 
     def key(self, k):
         if k in (13, 10):
             if self.state == "intro": self.start_scan()
             elif self.state == "report": self.after_report()
+            elif self.state == "model_report": self.act("monitor")
             return
         c = chr(k).lower() if 0 <= k < 256 else ""
         m = {"b": "scan", "c": "recal", "p": "pause", "m": "mode", "l": "lock", "s": "snooze",
-             "k": "skip", "e": "ease", "+": "sens+", "=": "sens+", "-": "sens-"}
+             "k": "skip", "e": "ease", "+": "sens+", "=": "sens+", "-": "sens-", "r": "record"}
         if c in m:
             self.act(m[c])
 
@@ -1022,6 +1130,11 @@ def make_landmarker():
 
 
 def main():
+    if "--train" in sys.argv:
+        model = pm.train_from_folder(rec_dir(), model_path())
+        print(json.dumps(model.metrics, indent=2))
+        print("Trustworthy:", model.trustworthy)
+        return
     ensure_model()
     mp, landmarker = make_landmarker()
     coach = Coach()
