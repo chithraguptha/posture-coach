@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Posture Monitor</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='11' fill='%2315231c'/%3E%3Ccircle cx='20' cy='10.5' r='4' fill='%237dffb4'/%3E%3Cpath d='M20 15.5v10M13 19.5h14M15 33l5-7.5 5 7.5' fill='none' stroke='%237dffb4' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;800&display=swap" rel="stylesheet">
 <style>
@@ -109,6 +110,7 @@ body.blocked .cam{position:fixed;z-index:60;left:50%;top:clamp(16px,6vh,60px);tr
         <label>Alert after slouching for <select id="delay"><option value="3">3 sec</option><option value="5">5 sec</option><option value="10" selected>10 sec</option><option value="20">20 sec</option><option value="30">30 sec</option></select></label>
         <label>Break reminder every <select id="brk"><option value="0">Off</option><option value="30">30 min</option><option value="45" selected>45 min</option><option value="60">60 min</option></select></label>
         <label>Sound alert <input type="checkbox" id="snd" checked></label>
+        <label>Pause alerts if the camera moves <input type="checkbox" id="drift" checked></label>
         <label>Block screen when slouching <input type="checkbox" id="blk" checked></label>
         <label>Block after the alert has lasted <select id="blkAfter"><option value="0">immediately</option><option value="15">15 sec</option><option value="30" selected>30 sec</option><option value="60">60 sec</option></select></label>
         <label>To unblock, hold good posture for <select id="hold"><option value="3">3 sec</option><option value="5" selected>5 sec</option><option value="10">10 sec</option></select></label>
@@ -143,7 +145,7 @@ let pose=null,running=false,paused=false,calibBuf=null,lastT=0;
 let badSince=0,alerted=false,lastSeen=Date.now(),sitStart=Date.now(),brkNotified=false;
 let blocked=false,goodSince=0,snoozeUntil=0,pip=null,lastNotif=0,sm=null;
 let st=store.get('pm_stats',{good:0,total:0,alerts:0});
-let bases=store.get('pm_base3',{});
+let bases=store.get('pm_base4',{});let calibStart=0;
 const mode=()=>document.querySelector('input[name=mode]:checked').value;
 const savedMode=store.get('pm_mode','front');document.querySelector('input[name=mode][value='+savedMode+']').checked=true;
 
@@ -155,7 +157,8 @@ const CHECKS={
     {k:'neck',  name:'Neck length',      dir:-1,thr:.10,unit:'%', msg:'Head is sinking toward your shoulders. Lengthen your neck and lift your chest.'},
     {k:'round', name:'Shoulder rounding',dir:-1,thr:.06,unit:'%', msg:'Shoulders are rounding forward. Pull your shoulder blades back and down.'},
     {k:'fwd',   name:'Head forward',     dir:+1,thr:.45,unit:'',  msg:'Head is pushing forward. Tuck your chin and bring your ears over your shoulders.'},
-    {k:'down',  name:'Looking down',     dir:+1,thr:.22,unit:'',  msg:'You are bending your neck to look down. Raise the screen or lift your chin.'},
+    {k:'pitch', name:'Head nod down',    dir:+1,thr:12, unit:'°', msg:'You are bending your neck to look down. Raise the screen or lift your chin.'},
+    {k:'down',  name:'Looking down',     dir:+1,thr:.22,unit:'',  msg:'You are bending your neck to look down. Raise the screen or lift your chin.', fallback:true},
     {k:'lean',  name:'Torso lean',       dir:0, thr:7,  unit:'°', msg:'Your upper body is leaning. Sit square in the chair.', opt:true},
     {k:'dist',  name:'Screen distance',  dir:+1,thr:.12,unit:'%', msg:'Leaning in toward the screen. Sit back against the chair.'},
     {k:'tilt',  name:'Shoulder level',   dir:0, thr:5,  unit:'°', msg:'Shoulders are uneven. Stop leaning on one side.'},
@@ -222,18 +225,88 @@ function measure(lm,W,H){
       head:earsOk?norm(Math.atan2(le.y-re.y,le.x-re.x)*180/Math.PI):0
     };
     if(lh.v>.6&&rh.v>.6){const hm={x:(lh.x+rh.x)/2,y:(lh.y+rh.y)/2};m.lean=ang(sm.x-hm.x,sm.y-hm.y)}
+    m.cx=sm.x;
+    Object.assign(m,headPose(n,le,re));
     return m;
   }else{
     const L=le.v+ls.v+lh.v, R=re.v+rs.v+rh.v;
     const [e,s,h]=L>=R?[le,ls,lh]:[re,rs,rh];
     if(s.v<.5||e.v<.4)return {err:'Your ear and shoulder need to be visible from the side.'};
     const facing=(n.x>s.x)?1:-1;          // which way you face in the image
-    const m={facing,slumpY:s.y};
+    const m={facing,slumpY:s.y,cx:s.x,scale:Math.max(1,h.v>.5?Math.hypot(s.x-h.x,s.y-h.y):Math.abs(e.y-s.y)*2)};
     m.neckA=ang((e.x-s.x)*facing,e.y-s.y);  // + = ear in front of shoulder
     if(h.v>.5){m.back=ang((s.x-h.x)*facing,s.y-h.y);m.recl=m.back;m.torsoLen=Math.hypot(s.x-h.x,s.y-h.y)}
     else m.hipMissing=true;
     return m;
   }
+}
+
+/* Head rotation from nose and ears (a generic head: ears 150 mm apart, ~105 mm behind the nose).
+   Good to a few degrees, and everything is compared with your own calibration anyway.
+   pitch > 0: chin down. yaw: turned left/right. roll: tilted. */
+function headPose(n,le,re){
+  if(le.v<.5||re.v<.5||n.v<.5)return {};
+  const roll=Math.atan2(le.y-re.y,le.x-re.x);
+  const em={x:(le.x+re.x)/2,y:(le.y+re.y)/2};
+  // undo the roll so pitch and yaw are measured in the head's own frame
+  const c=Math.cos(-roll),s=Math.sin(-roll),dx0=n.x-em.x,dy0=n.y-em.y;
+  const dx=dx0*c-dy0*s,dy=dx0*s+dy0*c;
+  const earSpan=Math.hypot(le.x-re.x,le.y-re.y);
+  const yaw=-Math.atan(1.43*Math.abs(dx)/Math.max(1,earSpan))*Math.sign(dx); // > 0: turned toward the image's right
+  const scale=earSpan/(150*Math.max(.3,Math.cos(yaw)));   // pixels per mm
+  const pitch=Math.asin(Math.max(-1,Math.min(1,(dy/scale-5)/105)));
+  const deg=180/Math.PI;
+  return {pitch:pitch*deg,yaw:yaw*deg,roll:norm(roll*deg)};
+}
+
+/* Turns noisy per-frame readings into stable decisions (same logic as the Mac app):
+   each check is judged on the median of the last 3 s, turns bad at 100 % of its limit
+   and only clears below 75 %, and judging pauses briefly during big movements. */
+class Judge{
+  constructor(){this.reset()}
+  reset(){this.hist={};this.bad={};this.msgs={};this.trail=[];this.frozenUntil=0}
+  update(now,checks,pos){
+    // speed against where you were ~0.3 s ago, so frame-to-frame jitter isn't "movement"
+    if(pos){const tr=this.trail;tr.push([now,pos[0],pos[1]]);while(tr.length>1&&now-tr[1][0]>=300)tr.shift();
+      const [t0,x0,y0]=tr[0],dt=(now-t0)/1000;if(dt>=.1&&Math.hypot(pos[0]-x0,pos[1]-y0)/dt>1.5)this.frozenUntil=now+1500}
+    const frozen=now<this.frozenUntil,med={};
+    for(const {k,frac,msg} of checks){
+      this.msgs[k]=msg;const h=this.hist[k]||(this.hist[k]=[]);
+      if(frac!=null&&!frozen)h.push([now,frac]);
+      while(h.length&&now-h[0][0]>3000)h.shift();
+      if(!h.length){if(frac==null)this.bad[k]=false;continue}
+      const v=h.map(x=>x[1]).sort((a,b)=>a-b);med[k]=v[v.length>>1];
+      if(!frozen)this.bad[k]=this.bad[k]?med[k]>=.75:med[k]>=1;
+    }
+    const keys=Object.keys(this.bad).filter(k=>this.bad[k]&&k in med).sort((a,b)=>med[b]-med[a]);
+    const vals=Object.values(med);
+    return {issues:keys.map(k=>this.msgs[k]),score:vals.length?Math.round(100*vals.reduce((a,m)=>a+Math.max(0,1-m/2),0)/vals.length):null,frozen};
+  }
+}
+const judge=new Judge();
+
+/* Camera moved? Compare a tiny grey copy of the background (you blanked out) with the one
+   saved at calibration. Correlation ignores brightness changes; a tilted lid drops it sharply. */
+const dcv=document.createElement('canvas');dcv.width=64;dcv.height=36;const dctx=dcv.getContext('2d',{willReadFrequently:true});
+function bgSnapshot(lm){
+  dctx.drawImage(vid,0,0,64,36);const px=dctx.getImageData(0,0,64,36).data,g=new Float32Array(64*36),mask=new Uint8Array(64*36);
+  let x0=1,x1=0,y0=1;for(const i of[0,7,8,11,12,13,14]){if((lm[i].visibility??1)>.4){x0=Math.min(x0,lm[i].x);x1=Math.max(x1,lm[i].x);y0=Math.min(y0,lm[i].y)}}
+  const pad=(x1-x0)*.35+.05;
+  for(let y=0;y<36;y++)for(let x=0;x<64;x++){const j=y*64+x,u=x/64,v=y/36;g[j]=.3*px[j*4]+.59*px[j*4+1]+.11*px[j*4+2];
+    mask[j]=(u>x0-pad&&u<x1+pad&&v>y0-.15)?0:1}
+  return {g,mask};
+}
+function bgCorrelation(a,b){
+  let n=0,sa=0,sb=0;for(let j=0;j<a.g.length;j++)if(a.mask[j]&&b.mask[j]){n++;sa+=a.g[j];sb+=b.g[j]}
+  if(n<200)return 1;const ma=sa/n,mb=sb/n;let num=0,da=0,db=0;
+  for(let j=0;j<a.g.length;j++)if(a.mask[j]&&b.mask[j]){const p=a.g[j]-ma,q=b.g[j]-mb;num+=p*q;da+=p*p;db+=q*q}
+  return da>0&&db>0?num/Math.sqrt(da*db):1;
+}
+let bgRef=null,movedSince=0,lastDrift=0;
+function cameraMoved(lm,t){
+  if(!$('drift').checked||!bgRef)return false;
+  if(t-lastDrift>2000){lastDrift=t;const r=bgCorrelation(bgRef,bgSnapshot(lm));movedSince=r<.6?(movedSince||t):0}
+  return movedSince&&t-movedSince>8000;
 }
 
 /* Smooth (exponential average) so one noisy frame doesn't trigger anything. */
@@ -245,43 +318,61 @@ function smooth(m){
   return sm;
 }
 
-/* Compare to calibration. Returns {issues, score}. */
-function evaluate(m,b){
-  const k=sensK(),out=[];let sumOk=0,n=0;
-  const derived={};
+/* Differences from the calibrated posture, per check. */
+const HEAD_KEYS=['neck','fwd','down','pitch','head'];
+function derive(m,b){
+  const derived={};let turned=false;
   if(mode()==='front'){
+    const pose=m.pitch!=null&&b.pitch!=null;
     derived.slump=(m.slumpY-b.slumpY)/b.face;     // shoulders lower in frame (face widths)
     derived.neck=m.neck/b.neck-1;
     derived.round=m.round/b.round-1;
     derived.fwd=m.fwd-b.fwd;
-    derived.down=m.down-b.down;
+    derived.pitch=pose?m.pitch-b.pitch:null;
+    derived.down=pose?null:m.down-b.down;
     derived.lean=(m.lean!=null&&b.lean!=null)?m.lean-b.lean:null;
     derived.dist=m.faceRel/b.faceRel-1;
     derived.tilt=m.tilt-b.tilt;
-    derived.head=m.head-b.head;
+    derived.head=pose?norm(m.roll-b.roll):m.head-b.head;
+    turned=pose&&m.yaw!=null&&b.yaw!=null&&Math.abs(m.yaw-b.yaw)>25;
+    if(turned)for(const key of HEAD_KEYS)derived[key]=null;
   }else{
     derived.back=(m.back!=null&&b.back!=null)?m.back-b.back:null;
     derived.neckA=m.neckA-b.neckA;
     derived.slumpS=(m.torsoLen&&b.torsoLen)?(1-m.torsoLen/b.torsoLen):null; // torso looks shorter when you collapse
     derived.recl=derived.back;
   }
+  return {derived,turned};
+}
+
+/* Your own resting wobble per check, from the calibration samples (robust spread). */
+function calibrationNoise(samples,b){
+  const vals={};for(const s of samples){const {derived}=derive(s,b);for(const k in derived){const v=derived[k];if(v!=null&&!Number.isNaN(v))(vals[k]||(vals[k]=[])).push(v)}}
+  const med=a=>{const v=[...a].sort((p,q)=>p-q);return v[v.length>>1]};
+  const noise={};for(const k in vals)if(vals[k].length>=5){const m=med(vals[k]);noise[k]=1.4826*med(vals[k].map(v=>Math.abs(v-m)))}
+  return noise;
+}
+
+/* Compare to calibration: updates the bars and returns per-check results for the Judge. */
+function evaluate(m,b){
+  const k=sensK(),checks=[];let sumOk=0,n=0;
+  const {derived,turned}=derive(m,b),noise=b.noise||{};
   for(const c of CHECKS[mode()]){
     const row=$('r_'+c.k);const v=derived[c.k];
-    if(v==null||Number.isNaN(v)){row.classList.add('na');row.querySelector('b').textContent='n/a';row.querySelector('i').style.width='0';continue}
+    if(c.fallback){row.style.display=(m.pitch!=null&&b.pitch!=null)?'none':''}
+    if(v==null||Number.isNaN(v)){row.classList.add('na');row.querySelector('b').textContent=(turned&&HEAD_KEYS.includes(c.k))?'turned':'n/a';row.querySelector('i').style.width='0';checks.push({k:c.k,frac:null,msg:c.msg});continue}
     row.classList.remove('na');
-    const thr=c.thr*k;
+    const thr=Math.max(c.thr*k,3*(noise[c.k]||0)); // never finer than 3x your own wobble
     const bad=c.dir===0?Math.abs(v):c.dir*v;      // positive = in the bad direction
     const frac=Math.max(0,bad)/thr;               // 1.0 = at the limit
-    const ok=frac<1;
-    if(!ok)out.push({c,frac});
+    checks.push({k:c.k,frac,msg:c.msg});
     sumOk+=Math.max(0,1-frac/2);n++;
     const i=row.querySelector('i');i.style.width=Math.max(4,Math.min(100,100-frac*50))+'%';
     i.style.background=frac>=1?'var(--bad)':frac>.6?'var(--warn)':'var(--good)';
     const shown=c.unit==='%'?Math.round(v*100)+'%':c.unit==='°'?(v>0?'+':'')+v.toFixed(0)+'°':(v>0?'+':'')+v.toFixed(2);
     row.querySelector('b').textContent=shown;
   }
-  out.sort((a,b)=>b.frac-a.frac);
-  return {issues:out.map(o=>o.c.msg),score:n?Math.round(100*sumOk/n):0};
+  return {checks,score:n?Math.round(100*sumOk/n):0};
 }
 
 function draw(lm,W,H,bad){
@@ -311,18 +402,29 @@ function tick(){
   const raw=measure(lm,W,H);
   if(raw.err){draw(lm,W,H,false);setState('warn','Adjust camera',raw.err);return}
   const m=smooth(raw);
-  if(calibBuf){calibBuf.push({...raw});draw(lm,W,H,false);setState('warn','Calibrating… '+Math.round(calibBuf.length/45*100)+'%','Hold still, sitting upright.');
-    if(calibBuf.length>=45){
+  if(calibBuf){calibBuf.push({...raw});calibStart=calibStart||t;draw(lm,W,H,false);
+    const pct=Math.min(100,Math.round((t-calibStart)/80));
+    setState('warn','Calibrating… '+pct+'%','Sit upright, breathe normally and look around your screen as you would while working.');
+    if(t-calibStart>=8000&&calibBuf.length>=20){
       const b={};for(const key of Object.keys(calibBuf[calibBuf.length-1])){const vals=calibBuf.map(x=>x[key]).filter(v=>typeof v==='number').sort((p,q)=>p-q);if(vals.length>calibBuf.length/2)b[key]=vals[vals.length>>1]}
-      bases[mode()]=b;store.set('pm_base3',bases);calibBuf=null;sm=null;
+      b.noise=calibrationNoise(calibBuf,b);
+      bases[mode()]=b;store.set('pm_base4',bases);calibBuf=null;calibStart=0;sm=null;judge.reset();
+      try{bgRef=bgSnapshot(lm)}catch{bgRef=null}movedSince=0;
+      setState('good','Calibrated','Monitoring against this posture now.');
       if(mode()==='side'&&b.back==null)setState('warn','Calibrated (no hip)','Your hip was not visible, so the back angle can\'t be measured. Move the camera back so your hip is in view and recalibrate.');
     }
     return}
   const b=bases[mode()];
   if(!b){draw(lm,W,H,false);setState('warn','Calibrate first','Sit upright and press Calibrate.');return}
-  const {issues,score}=evaluate(m,b),bad=issues.length>0;
-  $('score').firstChild.textContent=score;
+  if(mode()==='front'&&cameraMoved(lm,t)){draw(lm,W,H,false);badSince=0;setState('warn','Camera moved','The camera or laptop lid has moved since calibration. Sit in your good posture and press Calibrate.');return}
+  const evRaw=evaluate(raw,b);   // decisions use raw readings (the Judge does the smoothing)
+  const ev=evaluate(m,b);        // bars show the smoothed readings
+  const pos=mode()==='front'?[raw.cx/raw.face,raw.slumpY/raw.face]:[raw.cx/raw.scale,raw.slumpY/raw.scale];
+  const {issues,score,frozen}=judge.update(t,evRaw.checks,pos);
+  const bad=issues.length>0;
+  $('score').firstChild.textContent=score??ev.score;
   draw(lm,W,H,bad);
+  if(frozen){setState('','Moving…','Waiting for you to settle.');return}
   st.total++;if(!bad)st.good++;if(st.total%20===0)store.set('pm_stats',st);showStats();
   const delay=+$('delay').value*1000;
   if(mode()==='side'&&m.hipMissing&&!bad){setState('warn','Hip not visible','Back angle needs your hip in view. Move the camera further away.');return}
@@ -344,7 +446,7 @@ function loop(){tick();if(running&&!document.hidden)requestAnimationFrame(loop)}
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&running)requestAnimationFrame(loop)});
 setInterval(()=>{if(document.hidden)tick()},500);
 
-for(const r of document.querySelectorAll('input[name=mode]'))r.addEventListener('change',()=>{store.set('pm_mode',mode());renderRows();sm=null;badSince=0;unblock();
+for(const r of document.querySelectorAll('input[name=mode]'))r.addEventListener('change',()=>{store.set('pm_mode',mode());renderRows();sm=null;badSince=0;unblock();judge.reset();
   setState('warn',bases[mode()]?'Mode changed':'Calibrate first',bases[mode()]?'Using your saved calibration for this camera position.':'Sit upright and press Calibrate.')});
 
 $('start').addEventListener('click',async()=>{
@@ -361,7 +463,7 @@ $('start').addEventListener('click',async()=>{
     requestAnimationFrame(loop);
   }catch(e){$('start').disabled=false;setState('bad','Camera problem',(e&&e.name==='NotAllowedError')?'Camera permission was denied. Allow it in the address bar and try again.':'Could not start: '+(e&&e.message||e))}
 });
-$('calib').addEventListener('click',()=>{calibBuf=[];unblock()});
+$('calib').addEventListener('click',()=>{calibBuf=[];calibStart=0;unblock()});
 $('pause').addEventListener('click',()=>{paused=!paused;$('pause').textContent=paused?'Resume':'Pause';if(paused){unblock();setState('','Paused','Monitoring is paused.');document.title=baseTitle}else requestAnimationFrame(loop)});
 $('snooze').addEventListener('click',()=>{snoozeUntil=Date.now()+5*60000;unblock();setState('warn','Snoozed','Screen blocking is off for 5 minutes.')});
 $('float').addEventListener('click',async()=>{

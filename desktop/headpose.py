@@ -35,11 +35,12 @@ def euler_from_rvec(rvec):
     """Return (pitch, yaw, roll) in degrees. pitch > 0: chin down, yaw > 0: turned
     toward the image right, roll > 0: head tilted clockwise in the image."""
     R, _ = cv2.Rodrigues(rvec)
-    # R = Rz(roll) · Ry(yaw) · Rx(-pitch)
-    x = math.degrees(math.atan2(R[2, 1], R[2, 2]))
+    # R = Rz(roll) · Ry(yaw) · Rx(pitch). In these axes (y down, z away from the camera) a positive
+    # rotation about x moves the ears (behind the nose) up in the image: the chin drops.
+    pitch = math.degrees(math.atan2(R[2, 1], R[2, 2]))
     yaw = math.degrees(math.asin(max(-1.0, min(1.0, -R[2, 0]))))
     roll = math.degrees(math.atan2(R[1, 0], R[0, 0]))
-    return -x, yaw, roll
+    return pitch, yaw, roll
 
 
 def estimate(points, w, h, min_vis=0.5):
@@ -64,7 +65,7 @@ def estimate(points, w, h, min_vis=0.5):
 def project(pitch, yaw, roll, w, h, distance=600.0, center=None):
     """Inverse of estimate(): image positions of the model points for a given head
     rotation. Used by tests and simulations."""
-    p, y, r = (math.radians(v) for v in (-pitch, yaw, roll))
+    p, y, r = (math.radians(v) for v in (pitch, yaw, roll))
     Rx = np.array([[1, 0, 0], [0, math.cos(p), -math.sin(p)], [0, math.sin(p), math.cos(p)]])
     Ry = np.array([[math.cos(y), 0, math.sin(y)], [0, 1, 0], [-math.sin(y), 0, math.cos(y)]])
     Rz = np.array([[math.cos(r), -math.sin(r), 0], [math.sin(r), math.cos(r), 0], [0, 0, 1]])
