@@ -20,7 +20,7 @@ Allow Terminal to use the camera when macOS asks.
 3. **Baseline**: face the laptop holding the corrected posture; monitoring compares you to that.
 4. **Monitoring**: alert after 8 s of bad posture, full-screen lock after 20 s more. Hold good posture 5 s to unlock. 3 snoozes per hour; the lock always releases after 2 minutes and when you leave the camera view.
 
-Keys: `B` body scan · `C` recalibrate · `P` pause · `M` front/side camera · `L` lock on/off · `+`/`−` sensitivity · `S` snooze · `Q` quit
+Keys: `R` record postures · `B` body scan · `C` recalibrate · `P` pause · `M` front/side camera · `L` lock on/off · `+`/`−` sensitivity · `S` snooze · `Q` quit
 
 Settings live in `~/PostureCoach/config.json`, the per-minute log in `~/PostureCoach/log.csv`.
 
@@ -30,6 +30,12 @@ Settings live in `~/PostureCoach/config.json`, the per-minute log in `~/PostureC
 - **Your own noise level**: calibration takes 8 seconds while you breathe and look around normally. No check is judged more finely than about 3× your own resting wobble.
 - **Over time, not per frame**: each check uses the median of the last 3 seconds, turns bad at 100 % of its limit and only clears below 75 %. Big movements (reaching, stretching) pause judging for a moment.
 - **Camera moved**: a background snapshot is kept at calibration. If the laptop lid or camera shifts, alerts pause and you're asked to recalibrate.
+
+## Personal model
+
+Press `R` while monitoring to teach the app your own postures. It asks you to hold seven postures (good, slumped, head forward, looking down, leaning in, leaning sideways, good again) for about five minutes in total, then trains a small model on them.
+
+The model is tested on the last quarter of each recording, which it never trained on, and only takes over from the standard checks if it catches at least 80 % of bad posture and leaves at least 90 % of good posture alone. Record again any time to add more data; `python desktop/posture_coach.py --train` retrains from all recordings in `~/PostureCoach/recordings/`.
 
 ## Limits
 
