@@ -20,7 +20,7 @@ Allow Terminal to use the camera when macOS asks.
 3. **Baseline**: face the laptop holding the corrected posture; monitoring compares you to that.
 4. **Monitoring**: alert after 8 s of bad posture, full-screen lock after 20 s more. Hold good posture 5 s to unlock. 3 snoozes per hour; the lock always releases after 2 minutes and when you leave the camera view.
 
-Keys: `R` record postures · `B` body scan · `C` recalibrate · `P` pause · `M` front/side camera · `L` lock on/off · `+`/`−` sensitivity · `S` snooze · `Q` quit
+Keys: `R` record postures · `D` progress · `F` status pill · `B` body scan · `C` recalibrate · `P` pause · `M` front/side camera · `L` lock on/off · `+`/`−` sensitivity · `S` snooze · `Q` quit
 
 Settings live in `~/PostureCoach/config.json`, the per-minute log in `~/PostureCoach/log.csv`.
 
@@ -30,6 +30,12 @@ Settings live in `~/PostureCoach/config.json`, the per-minute log in `~/PostureC
 - **Your own noise level**: calibration takes 8 seconds while you breathe and look around normally. No check is judged more finely than about 3× your own resting wobble.
 - **Over time, not per frame**: each check uses the median of the last 3 seconds, turns bad at 100 % of its limit and only clears below 75 %. Big movements (reaching, stretching) pause judging for a moment.
 - **Camera moved**: a background snapshot is kept at calibration. If the laptop lid or camera shifts, alerts pause and you're asked to recalibrate.
+
+## Nudges and progress
+
+- **Gradual dim**: after the first alert the screen fades darker (a click-through overlay, so you can keep working) until the lock kicks in. Needs PyObjC, which the launcher installs; without it this step is skipped.
+- **Status pill** (`F`): a small always-on-top window with your current status and score.
+- **Progress dashboard** (`D`, or `python desktop/posture_coach.py --report`): a self-contained page with this week's good-posture share vs last week, a day streak, a daily chart, an hour-by-weekday heatmap of when you slouch, and your body-scan history.
 
 ## Personal model
 
