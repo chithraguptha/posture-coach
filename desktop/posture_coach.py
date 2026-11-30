@@ -24,6 +24,7 @@ import headpose
 from drift import Drift, person_box
 from temporal import Judge
 import personal_model as pm
+import report
 
 APP_DIR = os.path.expanduser("~/PostureCoach")
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
@@ -48,6 +49,9 @@ DEFAULT_CONFIG = dict(
     monitor_mode="front", # "front" (laptop camera) or "side" (camera beside you)
     camera_index=0,
     use_personal_model=True,  # once trained and accurate on held-out data
+    dim_before_lock=True,     # fade the screen gradually between the alert and the lock (needs PyObjC)
+    max_dim=0.6,
+    status_pill=False,        # small always-on-top status window (F)
 )
 SENS_K = {1: 1.5, 2: 1.2, 3: 1.0, 4: 0.8, 5: 0.65}
 
@@ -66,6 +70,10 @@ def rec_dir():
 
 def model_path():
     return os.path.join(APP_DIR, "personal_model.json")
+
+
+def report_path():
+    return os.path.join(APP_DIR, "report.html")
 
 
 # ---------------------------------------------------------------- storage
@@ -136,6 +144,45 @@ def elevate_lock_window(title, on):
             app.setPresentationOptions_(0)
     except Exception:
         pass
+
+
+def tweak_window(title, level=None, alpha=None, click_through=None, frame=None, borderless=False):
+    """Adjust one of our OpenCV windows through PyObjC. Returns False when that isn't possible."""
+    try:
+        from AppKit import NSApplication, NSScreen
+        from Foundation import NSMakeRect
+    except Exception:
+        return False
+    try:
+        for w in NSApplication.sharedApplication().windows():
+            if str(w.title()) != title:
+                continue
+            if borderless:
+                w.setStyleMask_(0)
+            if level is not None:
+                w.setLevel_(level)
+                w.setCollectionBehavior_((1 << 0) | (1 << 8) | (1 << 4))
+            if frame == "screen":
+                f = NSScreen.mainScreen().frame()
+                w.setFrame_display_(f, True)
+            elif frame is not None:
+                x, y, fw, fh = frame
+                sf = NSScreen.mainScreen().frame()
+                w.setFrame_display_(NSMakeRect(sf.size.width - fw - x, sf.size.height - fh - y, fw, fh), True)
+            if alpha is not None:
+                w.setOpaque_(False)
+                w.setAlphaValue_(float(alpha))
+            if click_through is not None:
+                w.setIgnoresMouseEvents_(bool(click_through))
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def open_file(path):
+    if IS_MAC:
+        subprocess.Popen(["open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 # ---------------------------------------------------------------- drawing helpers
@@ -461,6 +508,7 @@ class Coach:
         self.judge = Judge()
         self.model = pm.Model.load(model_path())
         self.recorder = None; self.train_result = None
+        self.dim_alpha = 0.0
         self.drift = Drift(REF_PATH)
         self.size = None; self.frame = None
         self.moved_since = None; self.last_drift_check = 0.0
@@ -522,7 +570,7 @@ class Coach:
         if len(self.snoozes) >= self.cfg["snooze_per_hour"]:
             self.status = ("No snoozes left", BAD, "You've used all snoozes this hour. Fix your posture to unlock.")
             return
-        self.snoozes.append(now); self.snooze_until = now + self.cfg["snooze_min"] * 60
+        self.snoozes.append(now); self.snooze_until = now + self.cfg["snooze_min"] * 60; self.dim_alpha = 0.0
         self.unlock(); self.bad_since = None
 
     def unlock(self):
@@ -548,7 +596,7 @@ class Coach:
                 self.sit_start = now; self.break_sent = False
             if self.state in ("scan", "correct", "front_capture") and self.hold:
                 self.hold.feed(None, now)
-            self.status = ("Away", MUT, "No one in view."); self.bad_since = None
+            self.status = ("Away", MUT, "No one in view."); self.bad_since = None; self.dim_alpha = 0.0
             self._flush_log(now)
             return
         self.last_seen = now
@@ -704,6 +752,24 @@ class Coach:
             self.train_result = str(e)
         self.judge.reset()
 
+    def make_report(self, open_it=True):
+        path = report.write_report(LOG_PATH, self.profile, report_path())
+        if open_it:
+            open_file(path)
+        return path
+
+    def render_pill(self):
+        """Small status window: coloured dot, status and score."""
+        label, col, _ = self.status
+        img = Image.new("RGB", (300, 64), BG)
+        d = ImageDraw.Draw(img)
+        d.ellipse((16, 20, 40, 44), fill=col)
+        d.text((54, 18), label, font=font(20, True), fill=INK)
+        if self.score is not None and self.state == "monitor":
+            s = str(self.score)
+            d.text((300 - 16 - d.textlength(s, font=font(20, True)), 18), s, font=font(20, True), fill=MUT)
+        return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+
     def model_active(self):
         return bool(self.model and self.cfg.get("use_personal_model") and self.model.trustworthy
                     and self.cfg["monitor_mode"] == "front")
@@ -730,7 +796,7 @@ class Coach:
 
     def _update_monitor(self, p, now, dt):
         if self.paused:
-            self.status = ("Paused", MUT, "Press P to resume."); return
+            self.status = ("Paused", MUT, "Press P to resume."); self.dim_alpha = 0.0; return
         mode = self.cfg["monitor_mode"]
         if mode == "front":
             m, err = front_measure(p, self.size)
@@ -777,13 +843,18 @@ class Coach:
                     self.alerted = True; a["alerts"] += 1; self.day["alerts"] += 1
                     beep(self.cfg); notify(issues[0])
                 can_lock = (self.cfg["lock_enabled"] and now > self.snooze_until and now > self.lock_cooldown)
+                if self.cfg.get("dim_before_lock") and not self.locked and now > self.snooze_until:
+                    ramp = (dur - self.cfg["alert_delay"]) / max(1.0, self.cfg["lock_delay"])
+                    cap = self.cfg["max_dim"] if self.cfg["lock_enabled"] else self.cfg["max_dim"] / 2
+                    self.dim_alpha = round(min(cap, max(0.0, ramp) * self.cfg["max_dim"]), 3)
                 if can_lock and not self.locked and dur >= self.cfg["alert_delay"] + self.cfg["lock_delay"]:
                     self.locked = True; self.lock_start = now; a["locks"] += 1; self.day["locks"] += 1
+                    self.dim_alpha = 0.0
                     beep(self.cfg, "Sosumi")
             else:
                 self.status = ("Watch it", WARN, issues[0])
         else:
-            self.bad_since = None; self.alerted = False
+            self.bad_since = None; self.alerted = False; self.dim_alpha = 0.0
             if self.locked:
                 self.good_since = self.good_since or now
                 if now - self.good_since >= self.cfg["unlock_hold"]:
@@ -980,8 +1051,9 @@ class Coach:
         self._button(d, "main", (x, by + 88, bw, bh), f"Lock: {'on' if self.cfg['lock_enabled'] else 'off'} (L)", "lock")
         self._button(d, "main", (x + bw + 10, by + 88, bw // 2 - 5, bh), "−", "sens-")
         self._button(d, "main", (x + bw + 10 + bw // 2 + 5, by + 88, bw // 2 - 5, bh), "+", "sens+")
-        label = "Teach it your postures (R)" if not self.model else "Record more postures (R)"
-        self._button(d, "main", (x, by + 132, w, bh), label, "record")
+        label = "Teach postures (R)" if not self.model else "More postures (R)"
+        self._button(d, "main", (x, by + 132, bw, bh), label, "record")
+        self._button(d, "main", (x + bw + 10, by + 132, bw, bh), "Progress (D)", "report")
         d.text((x, by + 172), f"Sensitivity {self.cfg['sensitivity']}/5", font=font(12), fill=MUT)
         last = self.profile.get("last_scan")
         if last and time.time() - last > 7 * 86400:
@@ -1083,6 +1155,8 @@ class Coach:
         elif action == "sens-": self.cfg["sensitivity"] = max(1, self.cfg["sensitivity"] - 1); save_json(CONFIG_PATH, self.cfg)
         elif action == "snooze": self.snooze()
         elif action == "record": self.start_recording()
+        elif action == "report": self.make_report()
+        elif action == "pill": self.cfg["status_pill"] = not self.cfg["status_pill"]; save_json(CONFIG_PATH, self.cfg)
         elif action == "monitor": self.state = "monitor"; self.judge.reset()
 
     def key(self, k):
@@ -1093,7 +1167,8 @@ class Coach:
             return
         c = chr(k).lower() if 0 <= k < 256 else ""
         m = {"b": "scan", "c": "recal", "p": "pause", "m": "mode", "l": "lock", "s": "snooze",
-             "k": "skip", "e": "ease", "+": "sens+", "=": "sens+", "-": "sens-", "r": "record"}
+             "k": "skip", "e": "ease", "+": "sens+", "=": "sens+", "-": "sens-", "r": "record",
+             "d": "report", "f": "pill"}
         if c in m:
             self.act(m[c])
 
@@ -1130,6 +1205,9 @@ def make_landmarker():
 
 
 def main():
+    if "--report" in sys.argv:
+        print(Coach().make_report(open_it=True))
+        return
     if "--train" in sys.argv:
         model = pm.train_from_folder(rec_dir(), model_path())
         print(json.dumps(model.metrics, indent=2))
@@ -1149,6 +1227,9 @@ def main():
     cv2.setMouseCallback(MAIN, lambda e, x, y, f, p: coach.click("main", x, y) if e == cv2.EVENT_LBUTTONDOWN else None)
     lock_open = False
     lock_size = screen_size()
+    DIM, PILL = "PostureCoach Dim", "PostureCoach Status"
+    dim_open = dim_ok = pill_open = False
+    dim_img = np.zeros((max(1, lock_size[1] // 4), max(1, lock_size[0] // 4), 3), np.uint8)
     last_detect, frame = 0.0, None
     t0 = time.monotonic()
 
@@ -1183,6 +1264,35 @@ def main():
             elevate_lock_window(LOCK, False)
             cv2.destroyWindow(LOCK); cv2.waitKey(1)
             lock_open = False
+
+        # gradual dim before the lock: a click-through black window whose opacity rises
+        if coach.dim_alpha > 0 and not coach.locked:
+            if not dim_open:
+                cv2.namedWindow(DIM, cv2.WINDOW_NORMAL)
+                cv2.imshow(DIM, dim_img); cv2.waitKey(1)
+                dim_ok = tweak_window(DIM, level=999, frame="screen", borderless=True, click_through=True, alpha=0.0)
+                if not dim_ok:  # without PyObjC this would be an opaque window: skip the dim step
+                    cv2.destroyWindow(DIM)
+                dim_open = True
+            if dim_ok:
+                cv2.imshow(DIM, dim_img)
+                tweak_window(DIM, alpha=coach.dim_alpha)
+        elif dim_open:
+            if dim_ok:
+                cv2.destroyWindow(DIM)
+            dim_open = dim_ok = False
+
+        if coach.cfg.get("status_pill"):
+            if not pill_open:
+                cv2.namedWindow(PILL, cv2.WINDOW_AUTOSIZE)
+                cv2.imshow(PILL, coach.render_pill()); cv2.waitKey(1)
+                if not tweak_window(PILL, level=3, frame=(20, 40, 300, 64)):
+                    try: cv2.setWindowProperty(PILL, cv2.WND_PROP_TOPMOST, 1)
+                    except Exception: pass
+                pill_open = True
+            cv2.imshow(PILL, coach.render_pill())
+        elif pill_open:
+            cv2.destroyWindow(PILL); pill_open = False
 
         k = cv2.waitKey(15)
         if k != -1:
