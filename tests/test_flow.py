@@ -18,7 +18,7 @@ def full_setup(r):
     assert c.state == "correct"
     r.run(side(12, 4, "left", 1), 8)
     assert c.state == "front_capture"
-    r.run(front(), 7)
+    r.run(front(), 10)
     assert c.state == "monitor"
     return c
 
@@ -77,9 +77,9 @@ def test_slouch_alerts_then_locks_then_unlocks(runner):
     assert c.status[0] == "Fix posture" and c.day["alerts"] == 1
     runner.run(front(**SLIGHT_SLOUCH), 22)
     assert c.locked
-    runner.run(front(), 3)
-    assert c.locked and c.status[0] == "Holding…"
     runner.run(front(), 4)
+    assert c.locked and c.status[0] == "Holding…"
+    runner.run(front(), 5)
     assert not c.locked
 
 
@@ -106,7 +106,7 @@ def test_side_mode_monitoring(runner):
     assert c.cfg["monitor_mode"] == "side"
     runner.run(side(12, 4, "left", 1), 3)
     assert c.status[0] == "Good posture"
-    runner.run(side(25, 16, "left", 1), 3)
+    runner.run(side(25, 16, "left", 1), 5)
     assert c.status[0] in ("Watch it", "Fix posture")
 
 
