@@ -24,6 +24,13 @@ Keys: `B` body scan · `C` recalibrate · `P` pause · `M` front/side camera · 
 
 Settings live in `~/PostureCoach/config.json`, the per-minute log in `~/PostureCoach/log.csv`.
 
+## How it decides
+
+- **True head angle**: a 3D head model is fitted to the face points, giving real pitch, yaw and roll. Looking down is measured as an angle, and checks that depend on the head are skipped while you're turned toward another screen.
+- **Your own noise level**: calibration takes 8 seconds while you breathe and look around normally. No check is judged more finely than about 3× your own resting wobble.
+- **Over time, not per frame**: each check uses the median of the last 3 seconds, turns bad at 100 % of its limit and only clears below 75 %. Big movements (reaching, stretching) pause judging for a moment.
+- **Camera moved**: a background snapshot is kept at calibration. If the laptop lid or camera shifts, alerts pause and you're asked to recalibrate.
+
 ## Limits
 
 Measurements are camera estimates, not a medical assessment. A front camera cannot see the spine directly; for the most accurate back angle use a second camera beside you (`M` for side mode).

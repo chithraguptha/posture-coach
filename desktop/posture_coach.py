@@ -20,6 +20,10 @@ import numpy as np
 import cv2
 from PIL import Image, ImageDraw, ImageFont
 
+import headpose
+from drift import Drift, person_box
+from temporal import Judge
+
 APP_DIR = os.path.expanduser("~/PostureCoach")
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
              "pose_landmarker_full/float16/1/pose_landmarker_full.task")
@@ -27,6 +31,7 @@ MODEL_PATH = os.path.join(APP_DIR, "pose_landmarker_full.task")
 PROFILE_PATH = os.path.join(APP_DIR, "profile.json")
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 LOG_PATH = os.path.join(APP_DIR, "log.csv")
+REF_PATH = os.path.join(APP_DIR, "camera_reference.png")
 IS_MAC = sys.platform == "darwin"
 
 DEFAULT_CONFIG = dict(
@@ -197,7 +202,7 @@ def wrap180(a):
     return a
 
 
-def front_measure(p):
+def front_measure(p, size=None):
     n, le, re, ls, rs = p[NOSE], p[L_EAR], p[R_EAR], p[L_SH], p[R_SH]
     if min(ls.v, rs.v, n.v) < 0.5:
         return None, "Face the camera with your face and both shoulders visible."
@@ -218,9 +223,14 @@ def front_measure(p):
              down=(n.y - emy) / face,
              tilt=wrap180(math.degrees(math.atan2(ls.y - rs.y, ls.x - rs.x))),
              head=wrap180(math.degrees(math.atan2(le.y - re.y, le.x - re.x))) if ears else 0.0)
+    m["cx"] = smx
     lh, rh = p[L_HIP], p[R_HIP]
     if lh.v > 0.6 and rh.v > 0.6:
         m["lean"] = ang_v(smx - (lh.x + rh.x) / 2, smy - (lh.y + rh.y) / 2)
+    if size is not None:
+        hp = headpose.estimate(p, *size)
+        if hp:
+            m.update(hp)
     return m, None
 
 
@@ -239,7 +249,7 @@ def side_measure(p, need_hip=True):
     if span > 0.45 * ref:
         return None, "Turn further sideways: your side should face the camera."
     facing = 1 if p[NOSE].x > e.x else -1
-    m = dict(side=side, neck=ang_v((e.x - s.x) * facing, e.y - s.y))
+    m = dict(side=side, neck=ang_v((e.x - s.x) * facing, e.y - s.y), sx=s.x, sy=s.y, scale=max(1.0, ref))
     if has_hip:
         m["torso"] = ang_v((s.x - h.x) * facing, s.y - h.y)
         m["torsoLen"] = math.hypot(s.x - h.x, s.y - h.y)
@@ -267,58 +277,113 @@ FRONT_CHECKS = [
     ("neck", "Neck length", -1, 0.10, "%", "Head is sinking toward your shoulders. Lengthen your neck, lift your chest."),
     ("round", "Shoulder rounding", -1, 0.06, "%", "Shoulders are rounding forward. Pull shoulder blades back and down."),
     ("fwd", "Head forward", +1, 0.45, "", "Head is pushing forward. Tuck your chin, ears over shoulders."),
+    ("pitch", "Head nod down", +1, 12, "°", "You're bending your neck to look down. Raise the screen or lift your chin."),
     ("down", "Looking down", +1, 0.22, "", "You're bending your neck to look down. Raise the screen or lift your chin."),
     ("lean", "Torso lean", 0, 7, "°", "Your upper body is leaning. Sit square in the chair."),
     ("dist", "Screen distance", +1, 0.12, "%", "Leaning in toward the screen. Sit back against the chair."),
     ("tilt", "Shoulder level", 0, 5, "°", "Shoulders are uneven. Stop leaning on one side."),
     ("head", "Head tilt", 0, 8, "°", "Head is tilted to one side."),
 ]
+# Checks that depend on where the head points; skipped while you look at another screen.
+HEAD_KEYS = {"neck", "fwd", "down", "pitch", "head"}
+TURN_LIMIT = 25.0  # degrees of head turn (vs calibration) treated as "looking elsewhere"
 
 
-def evaluate_front(m, b, k):
+def derive_front(m, b):
+    """Differences between a measurement and the calibrated baseline, per check."""
+    has_pose = "pitch" in m and "pitch" in b
     d = {"slump": (m["slumpY"] - b["slumpY"]) / b["face"],
          "neck": m["neck"] / b["neck"] - 1 if b.get("neck") else None,
          "round": m["round"] / b["round"] - 1,
-         "fwd": m["fwd"] - b["fwd"], "down": m["down"] - b["down"],
+         "fwd": m["fwd"] - b["fwd"],
+         "pitch": wrap180(m["pitch"] - b["pitch"]) if has_pose else None,
+         "down": None if has_pose else m["down"] - b["down"],
          "lean": (m["lean"] - b["lean"]) if ("lean" in m and "lean" in b) else None,
          "dist": m["face"] / b["face"] - 1,
-         "tilt": m["tilt"] - b["tilt"], "head": m["head"] - b["head"]}
-    rows, issues, ok_sum, n = [], [], 0.0, 0
+         "tilt": m["tilt"] - b["tilt"],
+         "head": wrap180(m["roll"] - b["roll"]) if has_pose else m["head"] - b["head"]}
+    turned = has_pose and abs(wrap180(m["yaw"] - b["yaw"])) > TURN_LIMIT
+    if turned:
+        for k in HEAD_KEYS:
+            d[k] = None
+    return d, turned
+
+
+def calibration_noise(samples, base):
+    """Robust spread (scaled MAD) of each check across the calibration samples.
+    A check is never judged more finely than ~3x your own resting wobble."""
+    vals = {}
+    for s in samples:
+        d, _ = derive_front(s, base)
+        for k, v in d.items():
+            if v is not None:
+                vals.setdefault(k, []).append(v)
+    noise = {}
+    for k, vs in vals.items():
+        if len(vs) >= 5:
+            med = float(np.median(vs))
+            noise[k] = round(1.4826 * float(np.median([abs(v - med) for v in vs])), 4)
+    return noise
+
+
+def front_checks(m, b, k):
+    """Per-frame result: rows for display and (key, frac, message) for the Judge.
+    frac is how far past its limit a check is (1.0 = at the limit)."""
+    d, turned = derive_front(m, b)
+    noise = b.get("noise", {})
+    rows, checks, ok_sum, n = [], [], 0.0, 0
     for key, label, dr, thr, unit, msg in FRONT_CHECKS:
         v = d.get(key)
         if v is None:
-            rows.append((label, "n/a", None)); continue
+            if key == "down" and "pitch" in m:
+                continue  # replaced by the true head angle
+            rows.append((label, "turned" if (turned and key in HEAD_KEYS) else "n/a", None))
+            checks.append((key, None, msg))
+            continue
+        limit = max(thr * k, 3 * noise.get(key, 0.0))
         bad = abs(v) if dr == 0 else dr * v
-        frac = max(0.0, bad) / (thr * k)
-        if frac >= 1: issues.append((frac, msg))
+        frac = max(0.0, bad) / limit
         ok_sum += max(0.0, 1 - frac / 2); n += 1
         shown = f"{v*100:+.0f}%" if unit == "%" else (f"{v:+.0f}°" if unit == "°" else f"{v:+.2f}")
         rows.append((label, shown, frac))
-    issues.sort(reverse=True)
-    return rows, [m for _, m in issues], round(100 * ok_sum / n) if n else 0
+        checks.append((key, frac, msg))
+    return rows, checks, round(100 * ok_sum / n) if n else 0
 
 
-def evaluate_side(m, t, k):
-    rows, issues, ok_sum, n = [], [], 0.0, 0
+def evaluate_front(m, b, k):
+    """Instantaneous verdict for one frame (the app itself smooths with a Judge)."""
+    rows, checks, score = front_checks(m, b, k)
+    issues = sorted(((f, msg) for _, f, msg in checks if f is not None and f >= 1), reverse=True)
+    return rows, [msg for _, msg in issues], score
 
-    def add(label, value, excess, tol, msg, unit="°"):
+
+def side_checks(m, t, k):
+    rows, checks, ok_sum, n = [], [], 0.0, 0
+
+    def add(key, label, value, excess, tol, msg, unit="°"):
         nonlocal ok_sum, n
         frac = max(0.0, excess) / (tol * k)
-        if frac >= 1: issues.append((frac, msg))
         ok_sum += max(0.0, 1 - frac / 2); n += 1
         rows.append((label, f"{value:.0f}{unit}", frac))
+        checks.append((key, frac, msg))
 
-    add("Neck angle", m["neck"], m["neck"] - t["neck_target"], 5,
+    add("neckA", "Neck angle", m["neck"], m["neck"] - t["neck_target"], 5,
         "Forward head. Tuck your chin and bring your ear over your shoulder.")
     if "torso" in m:
-        add("Back: forward", m["torso"], m["torso"] - t["torso_max"], 5,
+        add("fwdback", "Back: forward", m["torso"], m["torso"] - t["torso_max"], 5,
             "Your back is bending forward. Sit up from the hips, lift your chest.")
-        add("Back: slouch back", m["torso"], t["torso_min"] - m["torso"], 7,
+        add("backslouch", "Back: slouch back", m["torso"], t["torso_min"] - m["torso"], 7,
             "You're slouching backward. Sit upright with your lower back supported.")
     else:
         rows.append(("Back angle", "hip hidden", None))
-    issues.sort(reverse=True)
-    return rows, [m for _, m in issues], round(100 * ok_sum / n) if n else 0
+        checks += [("fwdback", None, ""), ("backslouch", None, "")]
+    return rows, checks, round(100 * ok_sum / n) if n else 0
+
+
+def evaluate_side(m, t, k):
+    rows, checks, score = side_checks(m, t, k)
+    issues = sorted(((f, msg) for _, f, msg in checks if f is not None and f >= 1), reverse=True)
+    return rows, [msg for _, msg in issues], score
 
 
 # ---------------------------------------------------------------- assessment
@@ -383,6 +448,10 @@ class Coach:
         self.day = self._load_today()
         self.last_tick = time.time()
         self.cam_frame = None; self.points = None
+        self.judge = Judge()
+        self.drift = Drift(REF_PATH)
+        self.size = None; self.frame = None
+        self.moved_since = None; self.last_drift_check = 0.0
 
     # ---------- logging
     def _load_today(self):
@@ -423,7 +492,7 @@ class Coach:
         self.step = "front"; self.hold = Hold(5); self.smooth = None
 
     def start_recalibrate(self):
-        self.unlock(); self.state = "front_capture"; self.hold = Hold(5); self.smooth = None
+        self.unlock(); self.state = "front_capture"; self.hold = Hold(8); self.smooth = None
 
     def toggle_mode(self):
         if self.cfg["monitor_mode"] == "front":
@@ -433,7 +502,7 @@ class Coach:
             self.cfg["monitor_mode"] = "side"
         else:
             self.cfg["monitor_mode"] = "front"
-        save_json(CONFIG_PATH, self.cfg); self.smooth = None; self.bad_since = None; self.unlock()
+        save_json(CONFIG_PATH, self.cfg); self.smooth = None; self.bad_since = None; self.unlock(); self.judge.reset()
 
     def snooze(self):
         now = time.time()
@@ -455,8 +524,9 @@ class Coach:
             save_json(PROFILE_PATH, self.profile); self.correct_start = time.time()
 
     # ---------- main update, called every processed frame
-    def update(self, lms, W, H, now):
+    def update(self, lms, W, H, now, frame=None):
         dt = min(1.0, now - self.last_tick); self.last_tick = now
+        self.size = (W, H); self.frame = frame
         self.points = to_points(lms, W, H) if lms is not None else None
         p = self.points
         if p is None:
@@ -486,7 +556,7 @@ class Coach:
 
     def _update_scan(self, p, now):
         if self.step == "front":
-            m, err = front_measure(p)
+            m, err = front_measure(p, self.size)
             self.msg = "Step 1 of 3 · Front"
             self.hint = err or "Sit exactly how you usually work. Don't fix anything. Hold still…"
             self.hold.feed(m, now)
@@ -566,21 +636,38 @@ class Coach:
             if self.hold.progress >= 1:
                 self.profile["side_corrected"] = median_dict(self.hold.samples)
                 save_json(PROFILE_PATH, self.profile)
-                self.state, self.hold, self.smooth = "front_capture", Hold(5), None
+                self.state, self.hold, self.smooth = "front_capture", Hold(8), None
 
     def _update_front_capture(self, p, now):
-        m, err = front_measure(p)
+        m, err = front_measure(p, self.size)
         self.msg = "Turn back to face the laptop"
-        self.hint = err or ("Keep the corrected posture: ears over shoulders, chest up, hips back. Hold still…"
+        self.hint = err or ("Keep the corrected posture: ears over shoulders, chest up, hips back. "
+                            "Breathe normally and look around your screen as you would while working…"
                             if self.profile.get("side_corrected") else
-                            "Sit as tall as you can: hips back, chest up, chin tucked. Hold still…")
+                            "Sit as tall as you can: hips back, chest up, chin tucked. "
+                            "Breathe normally and look around your screen…")
         self.hold.feed(m, now)
         if self.hold.progress >= 1:
-            self.profile["front_base"] = median_dict(self.hold.samples)
+            base = median_dict(self.hold.samples)
+            base["noise"] = calibration_noise(self.hold.samples, base)
+            self.profile["front_base"] = base
             save_json(PROFILE_PATH, self.profile)
+            if self.frame is not None and self.size:
+                self.drift.set_reference(self.frame, person_box(p, *self.size))
+            self.judge.reset(); self.moved_since = None
             self.state = "monitor"; self.smooth = None; self.bad_since = None
             self.cfg["monitor_mode"] = "front"; save_json(CONFIG_PATH, self.cfg)
             beep(self.cfg, "Glass"); notify("Calibrated. I'll watch your posture now.")
+
+    def _camera_moved(self, p, now):
+        if self.frame is None or self.size is None or now - self.last_drift_check < 2.0:
+            return self.moved_since is not None and now - self.moved_since > 8
+        self.last_drift_check = now
+        if self.drift.moved(self.frame, person_box(p, *self.size)):
+            self.moved_since = self.moved_since or now
+        else:
+            self.moved_since = None
+        return self.moved_since is not None and now - self.moved_since > 8
 
     def _smooth(self, m, a=0.3):
         if self.smooth is None or set(self.smooth) != set(m):
@@ -597,17 +684,27 @@ class Coach:
             self.status = ("Paused", MUT, "Press P to resume."); return
         mode = self.cfg["monitor_mode"]
         if mode == "front":
-            m, err = front_measure(p)
+            m, err = front_measure(p, self.size)
             if not m:
                 self.status = ("Adjust camera", WARN, err); return
-            m = self._smooth(m)
-            self.rows, issues, self.score = evaluate_front(m, self.profile["front_base"], self.k())
+            if self._camera_moved(p, now):
+                self.status = ("Camera moved", WARN, "The camera or laptop lid has moved since calibration. "
+                               "Sit in your good posture and press C to recalibrate.")
+                self.bad_since = None
+                return
+            self.rows, checks, inst = front_checks(m, self.profile["front_base"], self.k())
+            pos = (m["cx"] / m["face"], m["slumpY"] / m["face"])
         else:
             m, err = side_measure(p, need_hip=False)
             if not m:
                 self.status = ("Adjust camera", WARN, err); return
-            m = self._smooth(m)
-            self.rows, issues, self.score = evaluate_side(m, self.profile["targets"], self.k())
+            self.rows, checks, inst = side_checks(m, self.profile["targets"], self.k())
+            pos = (m["sx"] / m["scale"], m["sy"] / m["scale"])
+        issues, score, frozen = self.judge.update(now, checks, pos)
+        self.score = score if score is not None else inst
+        if frozen:
+            self.status = ("Moving…", MUT, "Waiting for you to settle.")
+            return
         bad = bool(issues)
         a = self.min_acc
         a["total"] += dt; a["good"] += 0 if bad else dt; a["score_sum"] += self.score; a["score_n"] += 1
@@ -953,7 +1050,7 @@ def main():
             res = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb),
                                               int((time.monotonic() - t0) * 1000))
             lms = res.pose_landmarks[0] if res.pose_landmarks else None
-            coach.update(lms, frame.shape[1], frame.shape[0], now)
+            coach.update(lms, frame.shape[1], frame.shape[0], now, frame)
 
         cv2.imshow(MAIN, coach.render(frame))
 

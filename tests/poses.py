@@ -12,17 +12,17 @@ def _set(L, i, x, y, z=0.0, v=0.99):
     L[i] = {"x": x / W, "y": y / H, "z": z / W, "visibility": v}
 
 
-def front(dy_head=0, dy_sh=0, half_shoulders=150, nose_z=-100, head_roll=0.0, dx=0):
-    """Person facing the camera. Positive dy_* moves points down (slumping)."""
+def front(dy_head=0, dy_sh=0, half_shoulders=200, nose_z=-100, head_roll=0.0, dx=0, pitch=0.0, yaw=0.0):
+    """Person facing the camera. Positive dy_* moves points down (slumping).
+    Face points come from a real 3D head projected through a webcam-like camera,
+    so head pitch/yaw/roll can be recovered from them."""
+    import headpose
     L = _blank()
     hy, sy = 230 + dy_head, 430 + dy_sh
-    r = math.radians(head_roll)
-
-    head_pts = {0: (640, hy, nose_z), 2: (610, hy - 20, 0), 5: (670, hy - 20, 0), 7: (570, hy, 0),
-                8: (710, hy, 0), 9: (620, hy + 45, 0), 10: (660, hy + 45, 0)}
-    for i, (px, py, z) in head_pts.items():
-        ox, oy = px - 640, py - hy
-        _set(L, i, 640 + dx + ox * math.cos(r) - oy * math.sin(r), hy + ox * math.sin(r) + oy * math.cos(r), z)
+    dist, f = 1100.0, float(W)
+    center = ((dx) * dist / f, (hy - H / 2) * dist / f)
+    for i, (px, py) in headpose.project(pitch, yaw, head_roll, W, H, distance=dist, center=center).items():
+        _set(L, i, px, py, nose_z if i == 0 else 0.0)
     _set(L, 11, 640 + dx + half_shoulders, sy)
     _set(L, 12, 640 + dx - half_shoulders, sy)
     _set(L, 13, 640 + dx + half_shoulders + 20, sy + 200)
@@ -56,4 +56,4 @@ def side(neck=25.0, torso=15.0, which="left", facing=1, hip_visible=True):
     return L
 
 
-SLIGHT_SLOUCH = dict(dy_head=40, dy_sh=28, half_shoulders=143, nose_z=-140)
+SLIGHT_SLOUCH = dict(dy_head=50, dy_sh=35, half_shoulders=190, nose_z=-140)
