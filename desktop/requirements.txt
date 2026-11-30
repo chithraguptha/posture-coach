@@ -1,0 +1,6 @@
+mediapipe>=0.10.14
+opencv-python>=4.8
+numpy
+pillow>=10.1
+certifi
+pyobjc-framework-Cocoa; sys_platform == "darwin"

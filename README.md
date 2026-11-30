@@ -1,0 +1,29 @@
+# PostureCoach
+
+An on-device posture coach that uses your camera to keep you sitting well while you work.
+Video is processed on your machine and never stored or uploaded.
+
+## What's in here
+
+| Folder | What it is |
+|---|---|
+| `desktop/` | Mac app (Python + MediaPipe + OpenCV). Body scan, guided correction, monitoring, full-screen lock. |
+| `web/` | Single-page browser version. Open `web/index.html` in Chrome; nothing to install. |
+
+## Desktop app
+
+Double-click `desktop/Start PostureCoach.command`. The first run creates a virtual environment, installs dependencies and downloads the MediaPipe pose model to `~/PostureCoach/`.
+Allow Terminal to use the camera when macOS asks.
+
+1. **Body scan**: front, one side, other side, sitting how you normally do. Produces a report of head position, upper-back angle, left/right balance, shoulder level and head tilt.
+2. **Correction**: stay sideways and adjust until head and back are inside your targets, then hold 5 s. Targets start realistic and tighten every week.
+3. **Baseline**: face the laptop holding the corrected posture; monitoring compares you to that.
+4. **Monitoring**: alert after 8 s of bad posture, full-screen lock after 20 s more. Hold good posture 5 s to unlock. 3 snoozes per hour; the lock always releases after 2 minutes and when you leave the camera view.
+
+Keys: `B` body scan · `C` recalibrate · `P` pause · `M` front/side camera · `L` lock on/off · `+`/`−` sensitivity · `S` snooze · `Q` quit
+
+Settings live in `~/PostureCoach/config.json`, the per-minute log in `~/PostureCoach/log.csv`.
+
+## Limits
+
+Measurements are camera estimates, not a medical assessment. A front camera cannot see the spine directly; for the most accurate back angle use a second camera beside you (`M` for side mode).

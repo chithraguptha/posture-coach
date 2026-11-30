@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Posture Monitor</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+/* VOICE: calm, clinical desk companion
+   IDEA: a physio's mirror that taps you on the shoulder
+   PICTURE: your live camera with a skeleton overlay and a big status word
+   COLOUR and TYPE: white/ink, green for good, warm red for slouch; Manrope
+   LAYOUT: camera left, live readout right; stacks on narrow screens */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#101418);--ink:light-dark(#101418,#eef1f4);--mut:light-dark(#5b6670,#9aa5b0);--line:light-dark(#e3e6e9,#2a3138);--card:light-dark(#f5f6f7,#171d23);--good:#17a865;--warn:#e8a317;--bad:#e5484d}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Manrope,system-ui,sans-serif}
+.wrap{max-width:1240px;margin:0 auto;padding:clamp(20px,3vw,40px) max(4vw,16px)}
+h1{font-size:34px;line-height:1.05;margin:0 0 4px;font-weight:800}
+.sub{color:var(--mut);margin:0 0 20px}
+.grid{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:24px;align-items:start}
+@media(max-width:820px){.grid{grid-template-columns:minmax(0,1fr)}}
+.cam{position:relative;background:#0b0e11;border-radius:14px;overflow:hidden;aspect-ratio:4/3}
+.cam video,.cam canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+.cam .ph{position:absolute;inset:0;display:grid;place-items:center;color:#cfd6dc;text-align:center;padding:24px}
+.state{border-radius:14px;padding:20px;background:var(--card);border:2px solid var(--line);transition:border-color .3s,background .3s}
+.state.good{border-color:var(--good)}.state.bad{border-color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,var(--card))}
+.state.warn{border-color:var(--warn)}
+.top{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
+.big{font-size:40px;font-weight:800;line-height:1.05}
+.score{font-size:40px;font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap}
+.score small{font-size:14px;color:var(--mut);font-weight:600}
+.state.good .big{color:var(--good)}.state.bad .big{color:var(--bad)}.state.warn .big{color:var(--warn)}
+.why{color:var(--mut);margin-top:6px;min-height:1.5em}
+.btns{display:flex;flex-wrap:wrap;gap:10px;margin:16px 0}
+button{font:600 16px Manrope,sans-serif;min-height:44px;padding:0 18px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button.pri{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--good);outline-offset:2px}
+.mode{display:flex;gap:8px;margin:0 0 14px;flex-wrap:wrap}
+.mode label{display:flex;gap:8px;align-items:center;margin:0;padding:8px 14px;border:1px solid var(--line);border-radius:10px;cursor:pointer;font-size:15px}
+.mode input{accent-color:var(--good)}
+.rows{display:grid;gap:9px;margin-top:14px}
+.row{display:grid;grid-template-columns:9.5em minmax(0,1fr) 4.2em;align-items:center;gap:10px;font-size:14px}
+.row.na{opacity:.4}
+.bar{height:10px;border-radius:6px;background:var(--line);overflow:hidden}.bar i{display:block;height:100%;width:0;background:var(--good);transition:width .25s}
+.row b{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:16px}
+.stat{background:var(--card);border-radius:12px;padding:12px}.stat b{display:block;font-size:24px;font-variant-numeric:tabular-nums}.stat span{font-size:13px;color:var(--mut)}
+details{margin-top:18px;background:var(--card);border-radius:12px;padding:12px 16px}
+summary{cursor:pointer;font-weight:600}
+details label{display:flex;justify-content:space-between;gap:12px;align-items:center;margin:10px 0;font-size:15px}
+input[type=range]{width:50%}select{font:16px Manrope;padding:6px;border-radius:8px}
+.tips{color:var(--mut);font-size:14px;margin-top:20px;padding-left:18px}
+.tips li{margin:4px 0}
+.block{position:fixed;inset:0;z-index:50;display:none;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;text-align:center;color:#fff;background:rgba(120,10,16,.88);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
+body.blocked .block{display:flex}
+body.blocked{overflow:hidden}
+body.blocked .cam{position:fixed;z-index:60;left:50%;top:clamp(16px,6vh,60px);transform:translateX(-50%);width:min(420px,80vw);box-shadow:0 0 0 4px #fff}
+.block h2{font-size:clamp(36px,6vw,56px);line-height:1.05;margin:0;font-weight:800;margin-top:min(330px,62vw)}
+.block p{margin:0;font-size:18px;max-width:34em}
+.hold{width:min(420px,80vw);height:14px;border-radius:8px;background:rgba(255,255,255,.25);overflow:hidden}.hold i{display:block;height:100%;width:0;background:#7dffb4;transition:width .2s}
+.block button{background:transparent;color:#fff;border-color:rgba(255,255,255,.6)}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Posture Monitor</h1>
+  <p class="sub">Runs entirely on your laptop. The video never leaves this page.</p>
+
+  <div class="grid">
+    <div>
+      <div class="mode" role="radiogroup" aria-label="Camera position">
+        <label><input type="radio" name="mode" value="front" checked> Laptop camera in front of me</label>
+        <label><input type="radio" name="mode" value="side"> Camera to my side (most accurate for back)</label>
+      </div>
+      <div class="cam">
+        <video id="vid" playsinline muted></video>
+        <canvas id="cv"></canvas>
+        <div class="ph" id="ph">Press <b>&nbsp;Start camera&nbsp;</b> and allow camera access.<br>Front: head and both shoulders in view (chest too if possible).<br>Side: ear, shoulder and hip in view.</div>
+      </div>
+      <div class="btns">
+        <button class="pri" id="start">Start camera</button>
+        <button id="calib" disabled>Calibrate (sit upright)</button>
+        <button id="pause" disabled>Pause</button>
+        <button id="float" disabled>Float over all apps</button>
+        <button id="reset">Reset stats</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="state" id="state">
+        <div class="top"><div class="big" id="big">Not started</div><div class="score" id="score">–<small>/100</small></div></div>
+        <div class="why" id="why">Start the camera, sit up straight, then press Calibrate.</div>
+      </div>
+
+      <div class="rows" id="rows" aria-label="Live measurements"></div>
+
+      <div class="stats">
+        <div class="stat"><b id="sGood">–</b><span>Good posture</span></div>
+        <div class="stat"><b id="sAlerts">0</b><span>Slouch alerts</span></div>
+        <div class="stat"><b id="sSit">0m</b><span>Sitting since break</span></div>
+      </div>
+
+      <details>
+        <summary>Settings</summary>
+        <label>Sensitivity (strict →) <input type="range" id="sens" min="1" max="5" value="4"></label>
+        <label>Alert after slouching for <select id="delay"><option value="3">3 sec</option><option value="5">5 sec</option><option value="10" selected>10 sec</option><option value="20">20 sec</option><option value="30">30 sec</option></select></label>
+        <label>Break reminder every <select id="brk"><option value="0">Off</option><option value="30">30 min</option><option value="45" selected>45 min</option><option value="60">60 min</option></select></label>
+        <label>Sound alert <input type="checkbox" id="snd" checked></label>
+        <label>Block screen when slouching <input type="checkbox" id="blk" checked></label>
+        <label>Block after the alert has lasted <select id="blkAfter"><option value="0">immediately</option><option value="15">15 sec</option><option value="30" selected>30 sec</option><option value="60">60 sec</option></select></label>
+        <label>To unblock, hold good posture for <select id="hold"><option value="3">3 sec</option><option value="5" selected>5 sec</option><option value="10">10 sec</option></select></label>
+      </details>
+
+      <ul class="tips">
+        <li><b>Calibrate</b> while sitting truly upright: hips back in the chair, chest up, ears over shoulders. Everything is measured against that.</li>
+        <li>The front camera can't see your spine directly. It detects a bent back from its effects: shoulders sinking, shoulders rounding inward, head dropping and moving forward. For exact back angles, put a phone or webcam to your side and pick <b>Camera to my side</b>.</li>
+        <li><b>Float over all apps</b> opens a small always-on-top window that turns red when you slouch.</li>
+        <li>Recalibrate if you move the laptop, change chairs or switch camera position.</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<div class="block" id="block" role="alertdialog" aria-label="Posture block">
+  <h2>Sit up straight</h2>
+  <p id="blkWhy">Fix your posture to unlock the screen.</p>
+  <div class="hold"><i id="holdBar"></i></div>
+  <p id="holdTxt" style="font-size:15px;opacity:.85">Hold good posture to unlock</p>
+  <button id="snooze">Snooze 5 min</button>
+</div>
+
+<script type="module">
+import {PoseLandmarker,FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+{
+const $=id=>document.getElementById(id);
+const vid=$('vid'),cv=$('cv'),ctx=cv.getContext('2d');
+const store={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch{}}};
+const baseTitle=document.title;
+let pose=null,running=false,paused=false,calibBuf=null,lastT=0;
+let badSince=0,alerted=false,lastSeen=Date.now(),sitStart=Date.now(),brkNotified=false;
+let blocked=false,goodSince=0,snoozeUntil=0,pip=null,lastNotif=0,sm=null;
+let st=store.get('pm_stats',{good:0,total:0,alerts:0});
+let bases=store.get('pm_base3',{});
+const mode=()=>document.querySelector('input[name=mode]:checked').value;
+const savedMode=store.get('pm_mode','front');document.querySelector('input[name=mode][value='+savedMode+']').checked=true;
+
+/* Checks. dir: +1 means bigger than baseline is bad, -1 smaller is bad, 0 either way.
+   thr: allowed deviation at normal sensitivity. msg: what to fix. */
+const CHECKS={
+  front:[
+    {k:'slump', name:'Back slumping',    dir:+1,thr:.22,unit:'',  msg:'Your back is slumping: shoulders are sinking. Sit tall, hips back in the chair.'},
+    {k:'neck',  name:'Neck length',      dir:-1,thr:.10,unit:'%', msg:'Head is sinking toward your shoulders. Lengthen your neck and lift your chest.'},
+    {k:'round', name:'Shoulder rounding',dir:-1,thr:.06,unit:'%', msg:'Shoulders are rounding forward. Pull your shoulder blades back and down.'},
+    {k:'fwd',   name:'Head forward',     dir:+1,thr:.45,unit:'',  msg:'Head is pushing forward. Tuck your chin and bring your ears over your shoulders.'},
+    {k:'down',  name:'Looking down',     dir:+1,thr:.22,unit:'',  msg:'You are bending your neck to look down. Raise the screen or lift your chin.'},
+    {k:'lean',  name:'Torso lean',       dir:0, thr:7,  unit:'°', msg:'Your upper body is leaning. Sit square in the chair.', opt:true},
+    {k:'dist',  name:'Screen distance',  dir:+1,thr:.12,unit:'%', msg:'Leaning in toward the screen. Sit back against the chair.'},
+    {k:'tilt',  name:'Shoulder level',   dir:0, thr:5,  unit:'°', msg:'Shoulders are uneven. Stop leaning on one side.'},
+    {k:'head',  name:'Head tilt',        dir:0, thr:8,  unit:'°', msg:'Head is tilted to one side.'}
+  ],
+  side:[
+    {k:'back',  name:'Back angle',       dir:+1,thr:7,  unit:'°', msg:'Your back is bending forward. Sit up from the hips and lift your chest.'},
+    {k:'neckA', name:'Neck angle',       dir:+1,thr:9,  unit:'°', msg:'Forward head. Tuck your chin and bring your ear over your shoulder.'},
+    {k:'slumpS',name:'Back slumping',    dir:+1,thr:.10,unit:'',  msg:'You are sinking down in the chair. Sit tall.'},
+    {k:'recl',  name:'Leaning back',     dir:-1,thr:12, unit:'°', msg:'You are slouching backward. Sit upright with your back supported.'}
+  ]
+};
+function sensK(){return[0,1.5,1.2,1,.8,.65][+$('sens').value]}
+
+function renderRows(){
+  $('rows').innerHTML=CHECKS[mode()].map(c=>'<div class="row" id="r_'+c.k+'"><span>'+c.name+'</span><div class="bar"><i></i></div><b>–</b></div>').join('');
+}
+renderRows();
+
+function setState(cls,big,why){const s=$('state');s.className='state '+cls;$('big').textContent=big;$('why').textContent=why;
+  pipUpdate(blocked?'bad':cls,blocked?'SIT UP':big,blocked?'Screen blocked until you fix your posture.':why)}
+function pipUpdate(cls,big,why){
+  if(!pip)return;const d=pip.document;
+  const col={good:'#17a865',bad:'#e5484d',warn:'#e8a317'}[cls]||'#9aa5b0';
+  d.body.style.background=cls==='bad'?'#e5484d':'#101418';
+  d.getElementById('pb').textContent=big+($('score').firstChild.textContent!=='–'&&!blocked?'  '+$('score').firstChild.textContent:'');
+  d.getElementById('pb').style.color=cls==='bad'?'#fff':col;
+  d.getElementById('pw').textContent=why;
+}
+function beep(){if(!$('snd').checked)return;try{const a=new (window.AudioContext||window.webkitAudioContext)(),o=a.createOscillator(),g=a.createGain();o.frequency.value=660;g.gain.setValueAtTime(.2,a.currentTime);g.gain.exponentialRampToValueAtTime(.001,a.currentTime+.5);o.connect(g).connect(a.destination);o.start();o.stop(a.currentTime+.5)}catch{}}
+function notify(msg){try{if(window.Notification&&Notification.permission==='granted'&&Date.now()-lastNotif>30000){lastNotif=Date.now();new Notification('Posture Monitor',{body:msg,silent:true})}}catch{}}
+function fmt(m){return m>=60?Math.floor(m/60)+'h '+(m%60)+'m':m+'m'}
+function showStats(){$('sGood').textContent=st.total?Math.round(100*st.good/st.total)+'%':'–';$('sAlerts').textContent=st.alerts}
+showStats();
+
+function block(why){$('blkWhy').textContent=why;if(blocked)return;blocked=true;goodSince=0;document.body.classList.add('blocked');
+  $('holdBar').style.width='0';$('holdTxt').textContent='Hold good posture for '+$('hold').value+' sec to unlock';notify('Screen blocked: '+why)}
+function unblock(){blocked=false;goodSince=0;document.body.classList.remove('blocked');document.title=baseTitle}
+
+const ang=(dx,dy)=>Math.atan2(dx,-dy)*180/Math.PI; // angle from vertical (up), degrees
+const norm=a=>{let d=((a%360)+540)%360-180;if(d>90)d-=180;if(d<-90)d+=180;return d};
+
+/* Raw measurements from one frame. Pixel coordinates so angles are true. */
+function measure(lm,W,H){
+  const P=i=>({x:lm[i].x*W,y:lm[i].y*H,z:lm[i].z*W,v:lm[i].visibility??1});
+  const n=P(0),le=P(7),re=P(8),ls=P(11),rs=P(12),lh=P(23),rh=P(24);
+  if(mode()==='front'){
+    if(ls.v<.5||rs.v<.5||n.v<.5)return {err:'Both shoulders and your face need to be visible.'};
+    const earsOk=le.v>.3&&re.v>.3;
+    // Head size as a ruler. Ear-to-ear shrinks when you turn your head, eyes-to-mouth shrinks when you nod,
+    // so take whichever is less squashed.
+    const ey={x:(P(2).x+P(5).x)/2,y:(P(2).y+P(5).y)/2},mo={x:(P(9).x+P(10).x)/2,y:(P(9).y+P(10).y)/2};
+    const face=Math.max(earsOk?Math.hypot(le.x-re.x,le.y-re.y):0,Math.hypot(ey.x-mo.x,ey.y-mo.y)/.45);
+    const sw=Math.hypot(ls.x-rs.x,ls.y-rs.y);
+    const sm={x:(ls.x+rs.x)/2,y:(ls.y+rs.y)/2,z:(ls.z+rs.z)/2};
+    const em=earsOk?{x:(le.x+re.x)/2,y:(le.y+re.y)/2}:{x:n.x,y:n.y-face*.15};
+    const m={
+      slumpY:sm.y, face, faceRel:face/W,
+      neck:(sm.y-em.y)/face,          // ear-line height above shoulder line, in face widths
+      round:sw/face,                  // shoulder span relative to head size: shrinks when shoulders roll in
+      fwd:(sm.z-n.z)/face,            // how far the nose is in front of the shoulders (depth)
+      down:(n.y-em.y)/face,           // nose below ear line: neck bending to look down
+      tilt:norm(Math.atan2(ls.y-rs.y,ls.x-rs.x)*180/Math.PI),
+      head:earsOk?norm(Math.atan2(le.y-re.y,le.x-re.x)*180/Math.PI):0
+    };
+    if(lh.v>.6&&rh.v>.6){const hm={x:(lh.x+rh.x)/2,y:(lh.y+rh.y)/2};m.lean=ang(sm.x-hm.x,sm.y-hm.y)}
+    return m;
+  }else{
+    const L=le.v+ls.v+lh.v, R=re.v+rs.v+rh.v;
+    const [e,s,h]=L>=R?[le,ls,lh]:[re,rs,rh];
+    if(s.v<.5||e.v<.4)return {err:'Your ear and shoulder need to be visible from the side.'};
+    const facing=(n.x>s.x)?1:-1;          // which way you face in the image
+    const m={facing,slumpY:s.y};
+    m.neckA=ang((e.x-s.x)*facing,e.y-s.y);  // + = ear in front of shoulder
+    if(h.v>.5){m.back=ang((s.x-h.x)*facing,s.y-h.y);m.recl=m.back;m.torsoLen=Math.hypot(s.x-h.x,s.y-h.y)}
+    else m.hipMissing=true;
+    return m;
+  }
+}
+
+/* Smooth (exponential average) so one noisy frame doesn't trigger anything. */
+function smooth(m){
+  if(!sm||sm._mode!==mode()){sm={...m,_mode:mode()};return sm}
+  const a=document.hidden?.6:.25;
+  for(const k in m){if(typeof m[k]==='number'&&typeof sm[k]==='number')sm[k]+=a*(m[k]-sm[k]);else sm[k]=m[k]}
+  for(const k in sm)if(!(k in m)&&k!=='_mode')delete sm[k];
+  return sm;
+}
+
+/* Compare to calibration. Returns {issues, score}. */
+function evaluate(m,b){
+  const k=sensK(),out=[];let sumOk=0,n=0;
+  const derived={};
+  if(mode()==='front'){
+    derived.slump=(m.slumpY-b.slumpY)/b.face;     // shoulders lower in frame (face widths)
+    derived.neck=m.neck/b.neck-1;
+    derived.round=m.round/b.round-1;
+    derived.fwd=m.fwd-b.fwd;
+    derived.down=m.down-b.down;
+    derived.lean=(m.lean!=null&&b.lean!=null)?m.lean-b.lean:null;
+    derived.dist=m.faceRel/b.faceRel-1;
+    derived.tilt=m.tilt-b.tilt;
+    derived.head=m.head-b.head;
+  }else{
+    derived.back=(m.back!=null&&b.back!=null)?m.back-b.back:null;
+    derived.neckA=m.neckA-b.neckA;
+    derived.slumpS=(m.torsoLen&&b.torsoLen)?(1-m.torsoLen/b.torsoLen):null; // torso looks shorter when you collapse
+    derived.recl=derived.back;
+  }
+  for(const c of CHECKS[mode()]){
+    const row=$('r_'+c.k);const v=derived[c.k];
+    if(v==null||Number.isNaN(v)){row.classList.add('na');row.querySelector('b').textContent='n/a';row.querySelector('i').style.width='0';continue}
+    row.classList.remove('na');
+    const thr=c.thr*k;
+    const bad=c.dir===0?Math.abs(v):c.dir*v;      // positive = in the bad direction
+    const frac=Math.max(0,bad)/thr;               // 1.0 = at the limit
+    const ok=frac<1;
+    if(!ok)out.push({c,frac});
+    sumOk+=Math.max(0,1-frac/2);n++;
+    const i=row.querySelector('i');i.style.width=Math.max(4,Math.min(100,100-frac*50))+'%';
+    i.style.background=frac>=1?'var(--bad)':frac>.6?'var(--warn)':'var(--good)';
+    const shown=c.unit==='%'?Math.round(v*100)+'%':c.unit==='°'?(v>0?'+':'')+v.toFixed(0)+'°':(v>0?'+':'')+v.toFixed(2);
+    row.querySelector('b').textContent=shown;
+  }
+  out.sort((a,b)=>b.frac-a.frac);
+  return {issues:out.map(o=>o.c.msg),score:n?Math.round(100*sumOk/n):0};
+}
+
+function draw(lm,W,H,bad){
+  cv.width=W;cv.height=H;ctx.clearRect(0,0,W,H);
+  const vis=i=>(lm[i].visibility??1)>.4;
+  const lines=[[11,12],[11,13],[12,14],[7,0],[0,8],[11,23],[12,24],[23,24],[7,11],[8,12]];
+  ctx.lineWidth=Math.max(3,W/160);ctx.strokeStyle=ctx.fillStyle=bad?'#e5484d':'#17a865';
+  for(const[a,b]of lines){if(!vis(a)||!vis(b))continue;ctx.beginPath();ctx.moveTo(lm[a].x*W,lm[a].y*H);ctx.lineTo(lm[b].x*W,lm[b].y*H);ctx.stroke()}
+  for(const i of[0,7,8,11,12,13,14,23,24]){if(!vis(i))continue;ctx.beginPath();ctx.arc(lm[i].x*W,lm[i].y*H,ctx.lineWidth*1.6,0,7);ctx.fill()}
+  const b=bases[mode()];
+  if(b&&b.slumpY){ctx.setLineDash([10,8]);ctx.strokeStyle='rgba(255,255,255,.65)';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(0,b.slumpY);ctx.lineTo(W,b.slumpY);ctx.stroke();ctx.setLineDash([])}
+}
+
+function tick(){
+  if(!running||paused||!pose||vid.readyState<2)return;
+  const now=performance.now();if(now<=lastT)return;lastT=now;
+  const W=vid.videoWidth,H=vid.videoHeight;
+  let res;try{res=pose.detectForVideo(vid,now)}catch{return}
+  const lm=res.landmarks&&res.landmarks[0];
+  const t=Date.now(),brk=+$('brk').value;
+  if(!lm){ctx.clearRect(0,0,cv.width,cv.height);
+    if(t-lastSeen>120000){sitStart=t;brkNotified=false}
+    if(blocked&&t-lastSeen>5000)unblock();
+    setState('','Away','No one in view.');badSince=0;return}
+  lastSeen=t;
+  $('sSit').textContent=fmt(Math.floor((t-sitStart)/60000));
+  const raw=measure(lm,W,H);
+  if(raw.err){draw(lm,W,H,false);setState('warn','Adjust camera',raw.err);return}
+  const m=smooth(raw);
+  if(calibBuf){calibBuf.push({...raw});draw(lm,W,H,false);setState('warn','Calibrating… '+Math.round(calibBuf.length/45*100)+'%','Hold still, sitting upright.');
+    if(calibBuf.length>=45){
+      const b={};for(const key of Object.keys(calibBuf[calibBuf.length-1])){const vals=calibBuf.map(x=>x[key]).filter(v=>typeof v==='number').sort((p,q)=>p-q);if(vals.length>calibBuf.length/2)b[key]=vals[vals.length>>1]}
+      bases[mode()]=b;store.set('pm_base3',bases);calibBuf=null;sm=null;
+      if(mode()==='side'&&b.back==null)setState('warn','Calibrated (no hip)','Your hip was not visible, so the back angle can\'t be measured. Move the camera back so your hip is in view and recalibrate.');
+    }
+    return}
+  const b=bases[mode()];
+  if(!b){draw(lm,W,H,false);setState('warn','Calibrate first','Sit upright and press Calibrate.');return}
+  const {issues,score}=evaluate(m,b),bad=issues.length>0;
+  $('score').firstChild.textContent=score;
+  draw(lm,W,H,bad);
+  st.total++;if(!bad)st.good++;if(st.total%20===0)store.set('pm_stats',st);showStats();
+  const delay=+$('delay').value*1000;
+  if(mode()==='side'&&m.hipMissing&&!bad){setState('warn','Hip not visible','Back angle needs your hip in view. Move the camera further away.');return}
+  if(bad){if(!badSince)badSince=t;goodSince=0;
+    if(blocked){$('holdBar').style.width='0';$('blkWhy').textContent=issues[0];document.title=(t%2000<1000)?'⛔ SIT UP':'⚠ Posture'}
+    if(t-badSince>=delay){setState('bad','Fix posture',issues[0]);if(!blocked)document.title='⚠ Sit up straight';
+      if(!alerted){alerted=true;st.alerts++;beep();notify(issues[0])}else if((t-badSince)%30000<600)beep();
+      if($('blk').checked&&t>snoozeUntil&&t-badSince>=delay+(+$('blkAfter').value)*1000)block(issues[0])}
+    else setState('warn','Watch it',issues[0]);
+  }else{badSince=0;alerted=false;
+    if(blocked){if(!goodSince)goodSince=t;const need=+$('hold').value*1000,p=Math.min(1,(t-goodSince)/need);
+      $('holdBar').style.width=(p*100)+'%';$('holdTxt').textContent=p<1?'Good, keep holding… '+Math.ceil((need-(t-goodSince))/1000)+'s':'Unlocked';
+      setState('good','Holding…','Keep good posture to unlock.');if(p>=1)unblock()}
+    else{document.title=baseTitle;setState('good','Good posture','Keep it up.')}}
+  if(brk&&t-sitStart>brk*60000&&!brkNotified){brkNotified=true;beep();notify('Time for a break');setState('warn','Take a break','You\'ve been sitting '+brk+' min. Stand up, walk, do 10 band pull-aparts.')}
+}
+
+function loop(){tick();if(running&&!document.hidden)requestAnimationFrame(loop)}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&running)requestAnimationFrame(loop)});
+setInterval(()=>{if(document.hidden)tick()},500);
+
+for(const r of document.querySelectorAll('input[name=mode]'))r.addEventListener('change',()=>{store.set('pm_mode',mode());renderRows();sm=null;badSince=0;unblock();
+  setState('warn',bases[mode()]?'Mode changed':'Calibrate first',bases[mode()]?'Using your saved calibration for this camera position.':'Sit upright and press Calibrate.')});
+
+$('start').addEventListener('click',async()=>{
+  $('start').disabled=true;setState('warn','Loading…','Downloading the pose model (first time takes a few seconds).');
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:960},height:{ideal:720},facingMode:'user'},audio:false});
+    vid.srcObject=stream;await vid.play();$('ph').style.display='none';
+    const fs=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    const opts=d=>({baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task",delegate:d},runningMode:'VIDEO',numPoses:1,minPoseDetectionConfidence:.5,minTrackingConfidence:.5});
+    try{pose=await PoseLandmarker.createFromOptions(fs,opts('GPU'))}catch{pose=await PoseLandmarker.createFromOptions(fs,opts('CPU'))}
+    running=true;$('calib').disabled=false;$('pause').disabled=false;$('float').disabled=false;
+    try{if(window.Notification&&Notification.permission==='default')Notification.requestPermission()}catch{}
+    setState('warn',bases[mode()]?'Ready':'Calibrate first',bases[mode()]?'Using your saved calibration. Recalibrate any time.':'Sit upright and press Calibrate.');
+    requestAnimationFrame(loop);
+  }catch(e){$('start').disabled=false;setState('bad','Camera problem',(e&&e.name==='NotAllowedError')?'Camera permission was denied. Allow it in the address bar and try again.':'Could not start: '+(e&&e.message||e))}
+});
+$('calib').addEventListener('click',()=>{calibBuf=[];unblock()});
+$('pause').addEventListener('click',()=>{paused=!paused;$('pause').textContent=paused?'Resume':'Pause';if(paused){unblock();setState('','Paused','Monitoring is paused.');document.title=baseTitle}else requestAnimationFrame(loop)});
+$('snooze').addEventListener('click',()=>{snoozeUntil=Date.now()+5*60000;unblock();setState('warn','Snoozed','Screen blocking is off for 5 minutes.')});
+$('float').addEventListener('click',async()=>{
+  if(pip){try{pip.close()}catch{}pip=null;$('float').textContent='Float over all apps';return}
+  if(!('documentPictureInPicture' in window)){setState('warn','Not supported','This browser cannot open an always-on-top window. Try the latest Chrome or Dia.');return}
+  try{
+    pip=await documentPictureInPicture.requestWindow({width:320,height:170});
+    const d=pip.document;
+    d.body.style.cssText='margin:0;font-family:Manrope,system-ui,sans-serif;color:#eef1f4;background:#101418;display:flex;flex-direction:column;justify-content:center;padding:14px 18px;height:100vh;box-sizing:border-box;transition:background .3s';
+    d.body.innerHTML='<div id="pb" style="font-size:32px;font-weight:800;line-height:1.05">Starting…</div><div id="pw" style="font-size:14px;opacity:.85;margin-top:6px"></div>';
+    pip.addEventListener('pagehide',()=>{pip=null;$('float').textContent='Float over all apps'});
+    $('float').textContent='Close floating window';
+    pipUpdate(blocked?'bad':'',blocked?'SIT UP':$('big').textContent,$('why').textContent);
+  }catch(e){pip=null;setState('warn','Could not float',String(e&&e.message||e))}
+});
+$('reset').addEventListener('click',()=>{st={good:0,total:0,alerts:0};store.set('pm_stats',st);sitStart=Date.now();showStats()});
+}
+</script>
+</body>
+</html>
